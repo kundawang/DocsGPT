@@ -49,6 +49,13 @@ MAX_XML_NESTING = 8
 # How much of a response to look at for a root tag, when its type doesn't say.
 SITEMAP_SNIFF_BYTES = 64 * 1024
 
+# How a sitemap's incremental XML read ended, so the caller can commit the
+# staged URLs only for a document that was read whole (or stopped on purpose
+# by the page budget).
+READ_COMPLETE = "complete"  # The whole XML document parsed to its closing root.
+READ_CAPPED = "capped"  # The caller's budget predicate stopped the read at an entry.
+READ_BROKEN = "broken"  # Parse error or nesting bound: the bytes are truncated/corrupt.
+
 
 def _is_gzip(content: bytes) -> bool:
     """Whether bytes start with the gzip magic number."""
@@ -79,23 +86,41 @@ def _local_name(tag: object) -> str:
 
 
 def _gunzip(data: bytes, url: str) -> Optional[bytes]:
-    """Decompress a gzip sitemap, refusing one that inflates past the cap.
+    """Decompress a gzip sitemap and verify the whole member, trailer included.
+
+    A download cut at the tail can leave the deflate payload complete while
+    the gzip trailer (CRC32 of the uncompressed bytes and the original size)
+    is missing or cut. ``decompress`` then returns every decoded byte
+    without raising and ``Decompress.eof`` stays false; accepting those bytes
+    as a complete sitemap would commit a prefix of the URL set and a sync
+    would delete the pages the missing tail listed. A bad CRC or size makes
+    zlib raise ``zlib.error`` when it reaches the trailer.
 
     Args:
         data: The gzip bytes.
         url: The sitemap's URL, for the log.
 
     Returns:
-        The XML bytes, or ``None`` when the file is corrupt or too large.
+        The XML bytes only when the gzip member ended and its checksum
+        verified, and the inflation stays within ``MAX_SITEMAP_BYTES``;
+        ``None`` when the file is corrupt, truncated or too large.
     """
     inflater = zlib.decompressobj(16 + zlib.MAX_WBITS)
     try:
+        # The max-length bound is one byte above the inflate cap; an output
+        # that hits it (or leaves unconsumed tail) is refused below, so any
+        # file accepted here fed all its input through the inflater.
         content = inflater.decompress(data, MAX_SITEMAP_BYTES + 1)
     except zlib.error as e:
         logger.warning(f"Skipping sitemap {url}: not valid gzip ({e})")
         return None
     if len(content) > MAX_SITEMAP_BYTES or inflater.unconsumed_tail:
         logger.warning(f"Skipping sitemap {url}: inflates past {MAX_SITEMAP_BYTES} bytes")
+        return None
+    if not inflater.eof:
+        # No Z_STREAM_END: the member's end (and therefore its CRC/size
+        # trailer) never arrived, even though the prefix decoded fine.
+        logger.warning(f"Skipping sitemap {url}: truncated gzip stream without its end or checksum")
         return None
     return content
 
@@ -148,7 +173,7 @@ def _read_entries(
     on_page: Callable[[str], None],
     on_child: Callable[[str], None],
     done: Callable[[], bool],
-) -> bool:
+) -> str:
     """Read a sitemap's ``<url>`` and ``<sitemap>`` entries incrementally.
 
     Every element is dropped from the tree once it is read, whatever its tag,
@@ -156,8 +181,14 @@ def _read_entries(
     becomes a large tree; reading stops at an element nested deeper than
     ``MAX_XML_NESTING``, as elements that never close can't be dropped. Tags
     match by local name, whatever the namespace and however it is quoted.
-    The defusedxml parser keeps entities and external references out. XML
-    that stops parsing, or nests too deep, keeps the entries read before.
+    The defusedxml parser keeps entities and external references out.
+
+    Entries are delivered to the callbacks as their elements close, but the
+    caller must only commit them when the read outcome is ``READ_COMPLETE``
+    (the whole document parsed) or ``READ_CAPPED`` (``done`` stopped it at
+    the page budget). A ``READ_BROKEN`` outcome means the bytes were
+    truncated or unparseable: the entries read before the break are a prefix,
+    not the sitemap's full discovery, and the caller discards them.
 
     Args:
         content: Raw sitemap XML, in its declared encoding (see ``_as_utf8``).
@@ -166,7 +197,7 @@ def _read_entries(
         done: Checked after each entry; True stops the reading.
 
     Returns:
-        False when ``done`` stopped the reading, True otherwise.
+        One of ``READ_COMPLETE``, ``READ_CAPPED`` or ``READ_BROKEN``.
     """
     # [element, the first <loc> read inside it] for each open element.
     open_elements: List[list] = []
@@ -174,8 +205,10 @@ def _read_entries(
         for event, element in ET.iterparse(io.BytesIO(_as_utf8(content)), events=("start", "end")):
             if event == "start":
                 if len(open_elements) >= MAX_XML_NESTING:
-                    logger.warning(f"Stopped reading a sitemap whose elements are nested more than {MAX_XML_NESTING} deep")
-                    return True
+                    logger.warning(
+                        f"Stopped reading a sitemap whose elements are nested more than {MAX_XML_NESTING} deep"
+                    )
+                    return READ_BROKEN
                 open_elements.append([element, ""])
                 continue
             _, address = open_elements.pop()
@@ -193,12 +226,14 @@ def _read_entries(
             if parent is not None:
                 parent[0].remove(element)
             if name in ("url", "sitemap") and done():
-                return False
+                return READ_CAPPED
     except (ET.ParseError, ValueError, LookupError) as e:
         # ValueError covers defusedxml's refusals and an encoding expat
-        # still won't take: one bad sitemap never fails the ingest.
-        logger.warning(f"Stopped reading a sitemap that could not be parsed: {e}")
-    return True
+        # still won't take. The entries read so far are a prefix of a file
+        # that never ended: report it broken so the caller stages nothing.
+        logger.warning(f"Stopped reading a sitemap that could not be parsed completely: {e}")
+        return READ_BROKEN
+    return READ_COMPLETE
 
 
 class SitemapLoader:
@@ -230,12 +265,21 @@ class SitemapLoader:
         # page_key of every page URL the current walk collected, so
         # duplicates and variants (``/a``, ``/a/``, ``/a#x``) count once.
         self._collected: Set[str] = set()
+        # URLs of the sitemap files the current walk fetched but could not
+        # read completely: a gzip whose end/checksum failed or XML that
+        # stopped mid-document. Their staged URLs were discarded, so the
+        # caller can fall back to a crawl or report the incomplete discovery.
+        self.corrupt_sitemaps: List[str] = []
 
     def collect_urls(self, sitemap_urls: List[str]) -> List[str]:
         """Walk several sitemaps in order against one shared page budget.
 
         A URL that turns out not to be a sitemap is skipped (a soft 404 at
-        ``/sitemap.xml`` is an HTML shell).
+        ``/sitemap.xml`` is an HTML shell). Each sitemap's URLs are staged
+        separately and committed only when that file read completely (or the
+        page budget stopped it on purpose): a truncated gzip or half XML
+        contributes nothing and is recorded in ``corrupt_sitemaps``, while
+        the other sitemaps' results are kept.
 
         Args:
             sitemap_urls: Sitemap or sitemap-index URLs.
@@ -247,6 +291,7 @@ class SitemapLoader:
         """
         visited: Set[str] = set()
         self._collected = set()
+        self.corrupt_sitemaps = []
         urls: List[str] = []
         # One URL past the limit tells "exactly the limit" from "more left".
         wanted = None if self.limit is None else self.limit + 1
@@ -368,6 +413,7 @@ class SitemapLoader:
         if visited is None:
             visited = set()
             self._collected = set()
+            self.corrupt_sitemaps = []
         key = sitemap_url.strip()
         if key in visited:
             logger.warning(f"Skipping already-visited sitemap: {sitemap_url}")
@@ -400,10 +446,18 @@ class SitemapLoader:
         # undone by requests; a gzip *file* is not).
         if _is_gzip(content):
             content = _gunzip(content, sitemap_url)
-            return [] if content is None else self._parse_sitemap(content, visited, depth, budget)
+            if content is None:
+                self._mark_corrupt(sitemap_url)
+                return []
+            return self._parse_sitemap(content, visited, depth, budget, sitemap_url)
         if self._is_sitemap(response, content):
-            return self._parse_sitemap(content, visited, depth, budget)
+            return self._parse_sitemap(content, visited, depth, budget, sitemap_url)
         return []
+
+    def _mark_corrupt(self, sitemap_url: str) -> None:
+        """Record a sitemap file that failed integrity verification, once per walk."""
+        if sitemap_url not in self.corrupt_sitemaps:
+            self.corrupt_sitemaps.append(sitemap_url)
 
     @staticmethod
     def _is_sitemap(response: requests.Response, content: bytes) -> bool:
@@ -417,16 +471,21 @@ class SitemapLoader:
         visited: Optional[Set[str]] = None,
         depth: int = 0,
         budget: Optional[int] = None,
+        sitemap_url: Optional[str] = None,
     ) -> List[str]:
-        """Return the page URLs in a sitemap, following nested sitemap indexes.
+        """Return the page URLs in one sitemap, following nested sitemap indexes.
 
-        The URL budget is shared by the whole walk: once it is spent, no more
-        page URLs are collected (the file isn't read further) and no more
-        child sitemaps are fetched. XML that stops parsing keeps the entries
-        read before the error rather than failing the whole ingest. A child
-        entry that turns out not to be a sitemap is dropped: only ``<url>``
-        entries are pages, and only after ``accept``. A page counts once per
-        walk (by ``page_key``).
+        This file's entries are staged in local lists and committed to the
+        walk-wide dedupe set only once the file has been read completely:
+        ``_read_entries`` reports ``READ_BROKEN`` for truncated XML or a
+        nesting stop, and then the whole staged result (pages and child
+        indexes) is discarded and the URL is recorded in
+        ``corrupt_sitemaps``. A ``READ_CAPPED`` stop is the shared page
+        budget doing its job, so the prefix collected so far is committed.
+        A complete file commits its pages and then its staged child
+        sitemaps are walked. A child entry that turns out not to be a
+        sitemap is dropped: only ``<url>`` entries are pages, and only
+        after ``accept``. A page counts once per walk (by ``page_key``).
 
         Args:
             sitemap_content: Raw sitemap XML, in its declared encoding.
@@ -434,17 +493,24 @@ class SitemapLoader:
             depth: How many sitemap indexes deep this sitemap is.
             budget: How many more URLs the walk may collect. ``None`` starts
                 from ``limit`` (itself ``None`` for no cap).
+            sitemap_url: This file's URL, for corruption reporting and logs.
 
         Returns:
             At most ``budget`` page URLs from this sitemap and the children it
-            was allowed to follow.
+            was allowed to follow; an empty list when the file was unreadable
+            in full.
         """
         budget = self.limit if budget is None else budget
         if visited is None:
             visited = set()
             self._collected = set()
+            self.corrupt_sitemaps = []
         urls: List[str] = []
         children: List[str] = []
+        # Keys of this file's staged pages, merged into the walk-wide set
+        # only on commit, so a file that later proves truncated cannot hide
+        # the same URL in a later, valid sitemap.
+        staged_keys: Set[str] = set()
 
         def remaining() -> Optional[int]:
             return None if budget is None else budget - len(urls)
@@ -463,9 +529,9 @@ class SitemapLoader:
                 key = page_key(url)
             except ValueError:
                 return
-            if key in self._collected:
+            if key in self._collected or key in staged_keys:
                 return
-            self._collected.add(key)
+            staged_keys.add(key)
             urls.append(url)
 
         def take_child(url: str) -> None:
@@ -474,10 +540,26 @@ class SitemapLoader:
 
         # The tree is gone once this returns, so it isn't held while the
         # child sitemaps are walked.
-        if not _read_entries(sitemap_content, take_page, take_child, lambda: remaining() == 0):
+        outcome = _read_entries(sitemap_content, take_page, take_child, lambda: remaining() == 0)
+        if outcome == READ_BROKEN:
+            # A truncated/corrupt file's prefix is not the site's full
+            # discovery: stage nothing from it and let the caller recover
+            # (another sitemap stays usable; the site may crawl instead).
+            logger.warning(
+                f"Discarding {len(urls)} URL(s) staged from sitemap {sitemap_url or sitemap_content[:32]!r}: "
+                "the file did not parse to its end"
+            )
+            if sitemap_url is not None:
+                self._mark_corrupt(sitemap_url)
+            return []
+        # Commit this file's pages into the walk-wide dedupe set.
+        self._collected.update(staged_keys)
+        if outcome == READ_CAPPED:
+            # The budget predicate stopped the read at a collected entry:
+            # the prefix is the intended capped result; no children read.
             return urls
 
-        # Check for nested sitemaps
+        # Complete read: check for nested sitemaps.
         for nested_sitemap_url in children:
             if remaining() == 0:
                 break

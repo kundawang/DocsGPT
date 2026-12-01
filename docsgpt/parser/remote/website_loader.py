@@ -723,16 +723,35 @@ class WebsiteLoader(BaseRemote):
         docs: List[Document] = []
         found_with = None
         limit_reached = False
+        # Sitemap files the walk fetched but could not read in full
+        # (truncated gzip, bad checksum, half XML). Their URLs were staged
+        # per file and discarded, so they never became a partial discovery.
+        sitemap_errors: List[str] = []
         if sitemaps:
             loader = SitemapLoader(limit=limit, accept=scope.accepts, keep_links=keep_links, budget=fetches)
             urls = loader.collect_urls(sitemaps)
+            sitemap_errors = list(loader.corrupt_sitemaps)
             if urls:
                 docs = loader.load_pages(urls)
                 found_with = "sitemap"
                 limit_reached = loader.limit_reached
+        # No usable sitemap pages (a corrupt sole sitemap now yields none
+        # instead of a prefix): Automatic discovery falls back to following
+        # links so the site's later pages are recovered rather than lost.
+        # Explicit sitemap-only discovery and a pasted sitemap address keep
+        # their stated mode.
         if not docs and discovery != "sitemap" and not pasted_sitemap:
             loader = CrawlerLoader(scope.accepts, limit=limit, keep_links=keep_links, budget=fetches)
             docs = loader.load_data(url)
             found_with = "links" if docs else None
             limit_reached = loader.limit_reached
-        return docs, {"url": url, "found_with": found_with, "pages": len(docs), "limit_reached": limit_reached}
+        return docs, {
+            "url": url,
+            "found_with": found_with,
+            "pages": len(docs),
+            "limit_reached": limit_reached,
+            # Empty for a healthy walk; the Settings report and the sync
+            # safety path can tell a damaged discovery from a clean one.
+            "sitemap_corrupt": bool(sitemap_errors),
+            "sitemap_errors": sitemap_errors,
+        }
