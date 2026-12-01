@@ -481,6 +481,43 @@ def _unparsed_files_report(reader: Any, base_dir: str) -> Dict[str, Any]:
     return {"files_unparsed": len(paths), "unparsed_files": paths[:_UNPARSED_FILES_LISTED]}
 
 
+def _skipped_objects_report(skipped: Any) -> Dict[str, Any]:
+    """The objects a remote loader (S3) left out over a size cap, for its completed event.
+
+    The source is indexed from what fit, so the ingest succeeds; the event
+    names what was skipped and why, so the operator can shrink or split the
+    objects rather than silently miss them.
+
+    Args:
+        skipped: ``S3Loader.skipped_objects`` (or ``None``): dicts of
+            ``{"key", "reason", "limit", "size"}``.
+
+    Returns:
+        ``{"files_skipped": n, "skipped_objects": [...]}``, or ``{}`` when
+        nothing was skipped.
+    """
+    if not isinstance(skipped, list) or not skipped:
+        return {}
+
+    def _int(value: Any) -> int:
+        try:
+            return int(value or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    listed = [
+        {
+            "key": str(item.get("key", "")),
+            "reason": str(item.get("reason", "")),
+            "limit": _int(item.get("limit")),
+            "size": _int(item.get("size")),
+        }
+        for item in skipped
+        if isinstance(item, dict)
+    ]
+    return {"files_skipped": len(listed), "skipped_objects": listed[:_UNPARSED_FILES_LISTED]}
+
+
 # Define a function to extract metadata from a given filename.
 
 
@@ -2387,6 +2424,7 @@ def remote_worker(
             website_fields = _record_website_report(
                 source_id_for_events, user, getattr(remote_loader, "report", None) or {}, fetched_at,
             )
+        skipped_fields = _skipped_objects_report(getattr(remote_loader, "skipped_objects", None))
         _publish_source_event(
             user, actor_id,
             "source.ingest.completed",
@@ -2399,6 +2437,7 @@ def remote_worker(
                 # Forward-looking contract: see ingest_worker.
                 "limited": False,
                 **website_fields,
+                **skipped_fields,
                 **_task_id_field(self),
             },
             scope={"kind": "source", "id": source_id_for_events},
@@ -2613,6 +2652,7 @@ def _sync_remote_changes(
             **({"no_changes": True} if plan.empty else {}),
             **counts,
             **website_fields,
+            **_skipped_objects_report(getattr(remote_loader, "skipped_objects", None)),
             **_task_id_field(task),
         },
         scope={"kind": "source", "id": source_id},

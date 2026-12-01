@@ -415,6 +415,40 @@ describe('source.ingest.failed', () => {
     expect(state.tasks[0].errorMessage).not.toContain('{{limit}}');
   });
 
+  it('words an S3 object over its byte cap in the UI language', () => {
+    let state = stateWithTask(makeTask({ status: 'training' }));
+    state = reducer(
+      state,
+      ingest('source.ingest.failed', {
+        error: "Object 's3://b/big.pdf' is 500,000 bytes; ...",
+        reason: 'object_too_large',
+        limit: 1000,
+      }),
+    );
+    expect(state.tasks[0].errorMessage).toBe(
+      i18n.t('modals.uploadDoc.progress.objectTooLarge', {
+        limit: (1000).toLocaleString(),
+      }),
+    );
+  });
+
+  it('words an S3 source over its download budget in the UI language', () => {
+    let state = stateWithTask(makeTask({ status: 'training' }));
+    state = reducer(
+      state,
+      ingest('source.ingest.failed', {
+        error: 'Reading s3://b/x takes this source past 256,000,000 bytes ...',
+        reason: 'too_many_bytes',
+        limit: 256000000,
+      }),
+    );
+    expect(state.tasks[0].errorMessage).toBe(
+      i18n.t('modals.uploadDoc.progress.tooManyBytes', {
+        limit: (256000000).toLocaleString(),
+      }),
+    );
+  });
+
   it('asks to reconnect when the connected account was rejected', () => {
     let state = stateWithTask(makeTask({ status: 'training' }));
     state = reducer(

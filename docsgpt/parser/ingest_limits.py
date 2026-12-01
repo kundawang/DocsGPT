@@ -8,6 +8,10 @@ from docsgpt.core.settings import settings
 
 TOO_MANY_FILES = "too_many_files"
 TOO_MANY_TOKENS = "too_many_tokens"
+# A single remote object (S3) is over its per-object byte cap.
+OBJECT_TOO_LARGE = "object_too_large"
+# The objects read for one remote source add up to more than its download budget.
+TOO_MANY_BYTES = "too_many_bytes"
 
 
 class IngestTooLarge(Exception):

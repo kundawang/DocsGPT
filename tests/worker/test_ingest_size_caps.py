@@ -178,6 +178,66 @@ class TestConnectorIngestCaps:
 
 
 @pytest.mark.unit
+class TestSkippedObjectsOnCompletedEvent:
+    """An S3 ingest indexes what fit and names the objects a size cap left out."""
+
+    def test_skipped_objects_are_reported_on_the_completed_event(
+        self, tmp_path, task_self, remote_pipeline, published, caps,
+    ):
+        remote_pipeline.loader.skipped_objects = [
+            {"key": "huge.pdf", "reason": "object_too_large", "limit": 1000, "size": 500_000},
+        ]
+
+        worker.remote_worker(
+            task_self, "s3://bucket", "bucket", "bob", "s3",
+            directory=str(tmp_path / "temp"), operation_mode="upload",
+        )
+
+        completed = next(payload for kind, payload in published if kind == "source.ingest.completed")
+        assert completed["files_skipped"] == 1
+        assert completed["skipped_objects"] == [
+            {"key": "huge.pdf", "reason": "object_too_large", "limit": 1000, "size": 500_000},
+        ]
+
+    def test_no_skips_means_no_extra_fields(
+        self, tmp_path, task_self, remote_pipeline, published, caps,
+    ):
+        remote_pipeline.loader.skipped_objects = []
+
+        worker.remote_worker(
+            task_self, "s3://bucket", "bucket", "bob", "s3",
+            directory=str(tmp_path / "temp"), operation_mode="upload",
+        )
+
+        completed = next(payload for kind, payload in published if kind == "source.ingest.completed")
+        assert "files_skipped" not in completed
+        assert "skipped_objects" not in completed
+
+
+@pytest.mark.unit
+class TestSkippedObjectsReport:
+    """``_skipped_objects_report`` shapes the skipped objects a loader recorded."""
+
+    def test_none_and_empty_add_no_fields(self):
+        assert worker._skipped_objects_report(None) == {}
+        assert worker._skipped_objects_report([]) == {}
+
+    def test_a_non_list_is_ignored(self):
+        # A MagicMock loader attribute must not read as skips.
+        assert worker._skipped_objects_report(MagicMock()) == {}
+
+    def test_entries_are_normalised_and_capped(self):
+        raw = [{"key": f"k{i}", "reason": "object_too_large", "limit": 1000, "size": 5000} for i in range(30)]
+        out = worker._skipped_objects_report(raw)
+
+        assert out["files_skipped"] == 30
+        assert len(out["skipped_objects"]) == worker._UNPARSED_FILES_LISTED
+        assert out["skipped_objects"][0] == {
+            "key": "k0", "reason": "object_too_large", "limit": 1000, "size": 5000,
+        }
+
+
+@pytest.mark.unit
 class TestCappedIngestIsNotRetried:
     def test_every_whole_source_ingest_task_fails_it_at_once(self):
         from docsgpt.api.user import tasks

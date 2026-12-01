@@ -1693,10 +1693,8 @@ class TestS3Loader:
             from docsgpt.parser.remote.s3_loader import S3Loader
 
             loader = S3Loader()
-            mock_body = MagicMock()
-            mock_body.read.return_value = b"hello world"
             loader.s3_client = MagicMock()
-            loader.s3_client.get_object.return_value = {"Body": mock_body}
+            loader.s3_client.get_object.return_value = {"Body": io.BytesIO(b"hello world")}
             result = loader.get_object_content("bucket", "file.txt")
             assert result == "hello world"
 
@@ -1708,10 +1706,8 @@ class TestS3Loader:
             from docsgpt.parser.remote.s3_loader import S3Loader
 
             loader = S3Loader()
-            mock_body = MagicMock()
-            mock_body.read.return_value = b""
             loader.s3_client = MagicMock()
-            loader.s3_client.get_object.return_value = {"Body": mock_body}
+            loader.s3_client.get_object.return_value = {"Body": io.BytesIO(b"")}
             result = loader.get_object_content("bucket", "file.txt")
             assert result is None
 

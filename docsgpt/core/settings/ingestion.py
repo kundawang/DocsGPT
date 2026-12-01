@@ -201,6 +201,26 @@ class IngestionSettings(SettingsGroup):
             "a bigger one falls back to per-file requests. 0 = always per-file."
         ),
     )
+    S3_INGEST_MAX_OBJECT_BYTES: int = Field(
+        default=100 * 1024 * 1024,
+        ge=0,
+        description=(
+            "Largest single object an S3 or MinIO ingest will download. An object the listing or GetObject "
+            "reports as bigger is skipped unread, and a stream that turns out longer than its reported size is "
+            "cut off at this many bytes and skipped; neither enters the index. The reported ContentLength is not "
+            "trusted on its own, so a forged small length cannot make the worker read an unbounded body. 0 disables."
+        ),
+    )
+    S3_INGEST_MAX_DOWNLOAD_BYTES: int = Field(
+        default=256 * 1024 * 1024,
+        ge=0,
+        description=(
+            "Total bytes one S3 or MinIO source ingest may download across all its objects. The budget is spent "
+            "as each object streams, so an oversized bucket stops partway through a single object rather than "
+            "after listing and reading everything; the source then fails with reason too_many_bytes and nothing "
+            "it read is indexed. 0 disables."
+        ),
+    )
 
     INGEST_QUEUE: str = Field(
         default="ingest",

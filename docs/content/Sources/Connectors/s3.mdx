@@ -41,3 +41,16 @@ In **Settings > Connectors**, pick **Amazon S3** and fill in:
 ## Sync into Knowledge
 
 Keep **Sync content now** selected and enter the **Bucket** name and an optional **Path prefix** to sync only part of it. DocsGPT reads the files it can parse under that prefix and syncs them on the schedule you choose. Choose **Just connect** to only save the account; **Sync content** on the connection's page adds a bucket later.
+
+## Large buckets and large objects
+
+DocsGPT walks the bucket one listing page at a time and reads each object as a stream, so neither a huge bucket nor one large file has to fit in the worker's memory at once. Three limits bound an ingest:
+
+| Setting | Default | Stops |
+| --- | --- | --- |
+| `INGEST_MAX_FILES` | `10000` | A prefix with more parseable files than this fails before any object is read. |
+| `S3_INGEST_MAX_OBJECT_BYTES` | `104857600` (100 MB) | An object over this is skipped unread: a listing that reports the size is refused before the download, and a body that turns out longer than it reported is cut off at the limit. The object does not enter the index. |
+| `S3_INGEST_MAX_DOWNLOAD_BYTES` | `268435456` (256 MB) | The bytes one source may download across all its objects. The budget is spent as each object streams, so an oversized prefix stops partway instead of earning the failure after a full download. The ingest then fails with `reason: too_many_bytes` and nothing it read is indexed. |
+
+Skipped objects do not fail the ingest: the source is indexed from the objects that fit, and the completed event carries `files_skipped` and `skipped_objects` (each `{key, reason, limit, size}`) so an operator can see what was left out and why. A source that hits the per-object limit shows the object size; one that hits the download budget fails and names the object that crossed it. Raise `S3_INGEST_MAX_OBJECT_BYTES`/`S3_INGEST_MAX_DOWNLOAD_BYTES` for bigger sources, or narrow the prefix. `0` turns either limit off.
+

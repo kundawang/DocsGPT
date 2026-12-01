@@ -192,6 +192,8 @@ export function attachmentFailureReason(
 const CAPPED_INGEST_MESSAGES: Record<string, string> = {
   too_many_files: 'modals.uploadDoc.progress.tooManyFiles',
   too_many_tokens: 'modals.uploadDoc.progress.tooManyTokens',
+  object_too_large: 'modals.uploadDoc.progress.objectTooLarge',
+  too_many_bytes: 'modals.uploadDoc.progress.tooManyBytes',
 };
 
 /** Failures worded by their ``reason`` alone: the connected account was rejected. */

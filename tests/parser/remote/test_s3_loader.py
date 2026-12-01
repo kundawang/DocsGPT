@@ -1,10 +1,39 @@
 """Tests for S3 loader implementation."""
 
+import io
 import json
 import pytest
 from unittest.mock import MagicMock, patch
 
 from botocore.exceptions import ClientError, NoCredentialsError
+
+
+class _StreamingBody(io.BytesIO):
+    """A GetObject body a streaming read drains, like botocore's.
+
+    ``io.BytesIO`` returns ``b""`` at end of stream, so a loader that loops on
+    ``read`` terminates; a ``MagicMock`` whose ``read`` returns the same bytes
+    forever would spin.
+    """
+
+    def __init__(self, data: bytes = b"", close_spy=None):
+        super().__init__(data)
+        self.bytes_read = 0
+        self.reads = 0
+        self.closed_by_loader = False
+        self._close_spy = close_spy
+
+    def read(self, size: int = -1) -> bytes:
+        chunk = super().read(size)
+        self.bytes_read += len(chunk)
+        self.reads += 1
+        return chunk
+
+    def close(self):
+        self.closed_by_loader = True
+        if self._close_spy is not None:
+            self._close_spy.append(True)
+        super().close()
 
 
 @pytest.fixture
@@ -348,8 +377,7 @@ class TestGetObjectContent:
         mock_client = MagicMock()
         s3_loader.s3_client = mock_client
 
-        mock_body = MagicMock()
-        mock_body.read.return_value = b"Hello, World!"
+        mock_body = _StreamingBody(b"Hello, World!")
         mock_client.get_object.return_value = {"Body": mock_body}
 
         result = s3_loader.get_object_content("test-bucket", "readme.txt")
@@ -374,8 +402,7 @@ class TestGetObjectContent:
         mock_client = MagicMock()
         s3_loader.s3_client = mock_client
 
-        mock_body = MagicMock()
-        mock_body.read.return_value = b"   \n\t  "
+        mock_body = _StreamingBody(b"   \n\t  ")
         mock_client.get_object.return_value = {"Body": mock_body}
 
         result = s3_loader.get_object_content("test-bucket", "empty.txt")
@@ -387,8 +414,7 @@ class TestGetObjectContent:
         mock_client = MagicMock()
         s3_loader.s3_client = mock_client
 
-        mock_body = MagicMock()
-        mock_body.read.return_value = b"\xff\xfe"  # Invalid UTF-8
+        mock_body = _StreamingBody(b"\xff\xfe")  # Invalid UTF-8
         mock_client.get_object.return_value = {"Body": mock_body}
 
         result = s3_loader.get_object_content("test-bucket", "binary.txt")
@@ -426,8 +452,7 @@ class TestGetObjectContent:
         mock_client = MagicMock()
         s3_loader.s3_client = mock_client
 
-        mock_body = MagicMock()
-        mock_body.read.return_value = b"PDF content"
+        mock_body = _StreamingBody(b"PDF content")
         mock_client.get_object.return_value = {"Body": mock_body}
 
         with patch.object(
@@ -456,8 +481,7 @@ class TestLoadData:
 
         # Setup mock get_object
         def get_object_side_effect(Bucket, Key):
-            mock_body = MagicMock()
-            mock_body.read.return_value = f"Content of {Key}".encode()
+            mock_body = _StreamingBody(f"Content of {Key}".encode())
             return {"Body": mock_body}
 
         mock_client.get_object.side_effect = get_object_side_effect
@@ -485,8 +509,7 @@ class TestLoadData:
         mock_client.get_paginator.return_value = paginator
         paginator.paginate.return_value = [{"Contents": [{"Key": "file.txt"}]}]
 
-        mock_body = MagicMock()
-        mock_body.read.return_value = b"File content"
+        mock_body = _StreamingBody(b"File content")
         mock_client.get_object.return_value = {"Body": mock_body}
 
         input_json = json.dumps(
@@ -511,8 +534,7 @@ class TestLoadData:
         mock_client.get_paginator.return_value = paginator
         paginator.paginate.return_value = [{"Contents": [{"Key": "docs/readme.md"}]}]
 
-        mock_body = MagicMock()
-        mock_body.read.return_value = b"Documentation"
+        mock_body = _StreamingBody(b"Documentation")
         mock_client.get_object.return_value = {"Body": mock_body}
 
         input_data = {
@@ -605,8 +627,7 @@ class TestLoadData:
         ]
 
         def get_object_side_effect(Bucket, Key):
-            mock_body = MagicMock()
-            mock_body.read.return_value = b"Text content"
+            mock_body = _StreamingBody(b"Text content")
             return {"Body": mock_body}
 
         mock_client.get_object.side_effect = get_object_side_effect
@@ -632,8 +653,7 @@ class TestLoadData:
         mock_client.get_paginator.return_value = paginator
         paginator.paginate.return_value = [{"Contents": [{"Key": "file.txt"}]}]
 
-        mock_body = MagicMock()
-        mock_body.read.return_value = b"Content"
+        mock_body = _StreamingBody(b"Content")
         mock_client.get_object.return_value = {"Body": mock_body}
 
         input_data = {
@@ -778,8 +798,7 @@ class TestGetObjectContentAdditional:
         mock_client = MagicMock()
         s3_loader.s3_client = mock_client
 
-        mock_body = MagicMock()
-        mock_body.read.return_value = b"PDF bytes"
+        mock_body = _StreamingBody(b"PDF bytes")
         mock_client.get_object.return_value = {"Body": mock_body}
 
         with patch.object(s3_loader, "_process_document", return_value="Extracted") as mock_proc:
@@ -805,8 +824,7 @@ class TestGetObjectContentAdditional:
         mock_client = MagicMock()
         s3_loader.s3_client = mock_client
 
-        mock_body = MagicMock()
-        mock_body.read.return_value = b""
+        mock_body = _StreamingBody(b"")
         mock_client.get_object.return_value = {"Body": mock_body}
 
         result = s3_loader.get_object_content("bucket", "empty.txt")
@@ -951,3 +969,230 @@ class TestLoadDataFileCap:
         with pytest.raises(IngestTooLarge):
             s3_loader.load_data({"aws_access_key_id": "k", "aws_secret_access_key": "s", "bucket": "b"})
         mock_client.get_object.assert_not_called()
+
+
+class _BoundedBody:
+    """A GetObject body that yields ``read(size)`` bytes, counting every read.
+
+    Unlike ``io.BytesIO`` it records how much was actually pulled and how many
+    times, so a test can prove the loader stopped at a cap instead of draining
+    an unbounded stream. Its ``close`` is recorded too.
+    """
+
+    def __init__(self, total: int, chunk: int = 1024):
+        self._left = total
+        self._chunk = chunk
+        self.bytes_read = 0
+        self.reads = 0
+        self.closed = False
+
+    def read(self, size: int = -1) -> bytes:
+        self.reads += 1
+        if self._left <= 0:
+            return b""
+        take = min(size if size and size > 0 else self._chunk, self._left, self._chunk)
+        self._left -= take
+        self.bytes_read += take
+        return b"x" * take
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class TestFakePaginatorPaging:
+    """A multi-page listing is streamed page by page, and the file cap holds across pages."""
+
+    @pytest.fixture
+    def client(self, s3_loader, mock_boto3):
+        client = MagicMock()
+        mock_boto3.client.return_value = client
+        s3_loader.s3_client = client
+        paginator = MagicMock()
+        client.get_paginator.return_value = paginator
+        return client, paginator
+
+    def test_reads_objects_across_several_pages(self, s3_loader, client):
+        mock_client, paginator = client
+        paginator.paginate.return_value = [
+            {"Contents": [{"Key": "a.txt", "Size": 2}]},
+            {"Contents": [{"Key": "b.txt", "Size": 2}]},
+            {"Contents": [{"Key": "c.txt", "Size": 2}]},
+        ]
+        mock_client.get_object.side_effect = lambda Bucket, Key: {
+            "Body": _StreamingBody(Key.encode()), "ContentLength": 5,
+        }
+
+        docs = s3_loader.load_data({"aws_access_key_id": "k", "aws_secret_access_key": "s", "bucket": "b"})
+
+        assert [d.extra_info["key"] for d in docs] == ["a.txt", "b.txt", "c.txt"]
+        assert paginator.paginate.call_args == ((), {"Bucket": "b", "Prefix": ""})
+
+    def test_file_cap_counts_across_pages_before_the_over_page_is_read(
+        self, s3_loader, client, monkeypatch,
+    ):
+        from docsgpt.core.settings import settings
+        from docsgpt.parser.ingest_limits import IngestTooLarge
+
+        mock_client, paginator = client
+        monkeypatch.setattr(settings, "INGEST_MAX_FILES", 2)
+        paginator.paginate.return_value = [
+            {"Contents": [{"Key": "a.txt", "Size": 1}, {"Key": "b.txt", "Size": 1}]},
+            {"Contents": [{"Key": "c.txt", "Size": 1}]},
+        ]
+        mock_client.get_object.side_effect = lambda Bucket, Key: {
+            "Body": _StreamingBody(b"x"), "ContentLength": 1,
+        }
+
+        with pytest.raises(IngestTooLarge):
+            s3_loader.load_data({"aws_access_key_id": "k", "aws_secret_access_key": "s", "bucket": "b"})
+
+        # a.txt and b.txt (page one) were read; c.txt (page two, over the cap) was not.
+        assert [c.kwargs["Key"] for c in mock_client.get_object.call_args_list] == ["a.txt", "b.txt"]
+
+
+class TestObjectSizeCaps:
+    """Every over-cap object is refused before it can enter the index."""
+
+    def _loader(self, s3_loader, mock_boto3, monkeypatch, max_object=1_000, max_download=0):
+        from docsgpt.core.settings import settings
+
+        monkeypatch.setattr(settings, "S3_INGEST_MAX_OBJECT_BYTES", max_object)
+        monkeypatch.setattr(settings, "S3_INGEST_MAX_DOWNLOAD_BYTES", max_download)
+        client = MagicMock()
+        mock_boto3.client.return_value = client
+        s3_loader.s3_client = client
+        paginator = MagicMock()
+        client.get_paginator.return_value = paginator
+        paginator.paginate.return_value = [{"Contents": []}]
+        return s3_loader, client, paginator
+
+    def test_a_listing_size_over_the_object_cap_is_skipped_unread(self, s3_loader, mock_boto3, monkeypatch):
+        loader, client, paginator = self._loader(s3_loader, mock_boto3, monkeypatch)
+        paginator.paginate.return_value = [
+            {"Contents": [{"Key": "big.txt", "Size": 50_000}, {"Key": "ok.txt", "Size": 10}]},
+        ]
+        client.get_object.side_effect = lambda Bucket, Key: {
+            "Body": _StreamingBody(b"fine"), "ContentLength": 4,
+        }
+
+        docs = loader.load_data({"aws_access_key_id": "k", "aws_secret_access_key": "s", "bucket": "b"})
+
+        assert [d.extra_info["key"] for d in docs] == ["ok.txt"]
+        client.get_object.assert_called_once_with(Bucket="b", Key="ok.txt")
+        assert loader.skipped_objects == [
+            {"key": "big.txt", "reason": "object_too_large", "limit": 1_000, "size": 50_000},
+        ]
+
+    def test_a_forged_small_content_length_is_cut_off_at_the_cap(self, s3_loader, mock_boto3, monkeypatch):
+        """The reported ContentLength says 1 byte; the stream is effectively endless.
+        The loader must stop at the per-object cap, not read the whole stream."""
+        loader, client, paginator = self._loader(s3_loader, mock_boto3, monkeypatch, max_object=10_000)
+        paginator.paginate.return_value = [
+            {"Contents": [{"Key": "liar.csv", "Size": 1}]},
+        ]
+        body = _BoundedBody(total=10_000_000, chunk=1024)
+        client.get_object.return_value = {"Body": body, "ContentLength": 1}
+
+        docs = loader.load_data({"aws_access_key_id": "k", "aws_secret_access_key": "s", "bucket": "b"})
+
+        assert docs == []
+        assert body.bytes_read <= 10_000 + 1024  # one chunk past the cap at most
+        assert body.bytes_read < 10_000_000
+        assert body.closed is True
+        assert loader.skipped_objects[0]["reason"] == "object_too_large"
+
+    def test_the_download_budget_stops_a_bucket_of_many_objects(self, s3_loader, mock_boto3, monkeypatch):
+        from docsgpt.parser.ingest_limits import IngestTooLarge
+
+        loader, client, paginator = self._loader(s3_loader, mock_boto3, monkeypatch, max_object=0, max_download=2_500)
+        paginator.paginate.return_value = [
+            {"Contents": [{"Key": f"{i}.txt", "Size": 1_000} for i in range(5)]},
+        ]
+        bodies = []
+
+        def get_object(Bucket, Key):
+            body = _StreamingBody(b"d" * 1_000)
+            bodies.append(body)
+            return {"Body": body, "ContentLength": 1_000}
+
+        client.get_object.side_effect = get_object
+
+        with pytest.raises(IngestTooLarge) as raised:
+            loader.load_data({"aws_access_key_id": "k", "aws_secret_access_key": "s", "bucket": "b"})
+
+        assert raised.value.reason == "too_many_bytes"
+        assert raised.value.limit == 2_500
+        # The source is refused once the budget is exhausted, not after every object.
+        assert len(bodies) <= 3
+        assert all(body.closed for body in bodies)
+
+
+class TestNormalPdfIngest:
+    """A real, small PDF goes through parse and the Body is closed afterwards."""
+
+    def test_small_pdf_is_parsed_and_its_body_closed(self, s3_loader, mock_boto3):
+        pdf_bytes = _minimal_pdf()
+        body = _StreamingBody(pdf_bytes)
+        client = MagicMock()
+        mock_boto3.client.return_value = client
+        s3_loader.s3_client = client
+        paginator = MagicMock()
+        client.get_paginator.return_value = paginator
+        paginator.paginate.return_value = [{"Contents": [{"Key": "tiny.pdf", "Size": len(pdf_bytes)}]}]
+        client.get_object.return_value = {"Body": body, "ContentLength": len(pdf_bytes)}
+
+        with patch.object(s3_loader, "_process_document", return_value="Hello PDF") as process:
+            docs = s3_loader.load_data(
+                {"aws_access_key_id": "k", "aws_secret_access_key": "s", "bucket": "b"}
+            )
+
+        assert [d.text for d in docs] == ["Hello PDF"]
+        process.assert_called_once_with(pdf_bytes, "tiny.pdf")
+        assert body.bytes_read == len(pdf_bytes)
+        assert body.closed is True
+
+    def test_a_real_pdf_parses_end_to_end(self, s3_loader, mock_boto3):
+        """No mocked parser: SimpleDirectoryReader reads the real PDF bytes."""
+        pdf_bytes = _minimal_pdf()
+        body = _StreamingBody(pdf_bytes)
+        client = MagicMock()
+        mock_boto3.client.return_value = client
+        s3_loader.s3_client = client
+        paginator = MagicMock()
+        client.get_paginator.return_value = paginator
+        paginator.paginate.return_value = [{"Contents": [{"Key": "tiny.pdf", "Size": len(pdf_bytes)}]}]
+        client.get_object.return_value = {"Body": body, "ContentLength": len(pdf_bytes)}
+
+        docs = s3_loader.load_data(
+            {"aws_access_key_id": "k", "aws_secret_access_key": "s", "bucket": "b"}
+        )
+
+        assert len(docs) == 1
+        assert "Hello PDF" in docs[0].text
+        assert body.closed is True
+
+
+def _minimal_pdf() -> bytes:
+    """A one-page PDF whose text layer contains "Hello PDF"."""
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] "
+        b"/Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+    ]
+    stream = b"BT /F1 24 Tf 20 100 Td (Hello PDF) Tj ET"
+    objects.append(b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream")
+    objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for number, obj in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % number + obj + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n" % (len(objects) + 1)
+    out += b"0000000000 65535 f \n"
+    for offset in offsets[1:]:
+        out += b"%010d 00000 n \n" % offset
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref)
+    return bytes(out)

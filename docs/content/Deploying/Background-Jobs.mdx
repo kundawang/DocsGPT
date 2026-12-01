@@ -85,6 +85,8 @@ A large remote source, such as a big GitHub repository, can turn into hundreds o
 
 A source over a cap fails at once, without retries. Its `source.ingest.failed` event carries `reason` (`too_many_files` or `too_many_tokens`) and `limit`, and the upload shows a message naming the limit. A scheduled sync of a source that has grown past a cap fails the same way and keeps the index it had. Re-ingest of an existing source is not checked. `0` turns a cap off.
 
+An S3 or MinIO source has two further byte caps, spent as each object streams rather than after a full download: `S3_INGEST_MAX_OBJECT_BYTES` (`100 MB`) skips an object that is, or turns out to be, larger, and `S3_INGEST_MAX_DOWNLOAD_BYTES` (`256 MB`) bounds one source's total and fails it with reason `too_many_bytes`. A skipped object does not fail the source; the completed event names it in `skipped_objects`. See [Amazon S3](/Sources/Connectors/s3#large-buckets-and-large-objects).
+
 The file cap's default is the same number as `UPLOAD_MAX_ARCHIVE_FILES`'s, but the two are separate settings: if you raise the archive limit, raise `INGEST_MAX_FILES` too, or a zip that unpacks can still fail its ingest (as can one over the token cap). 20 million tokens is about 80 MB of plain text, more than a 100 MB upload (`UPLOAD_MAX_FILE_BYTES`) of documents usually holds, and several hours of embedding on a CPU model. Raise either cap if your sources are bigger and your workers can take it.
 
 ### The same source twice
