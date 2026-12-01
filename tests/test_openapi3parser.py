@@ -46,19 +46,24 @@ def test_get_operations_follows_spec_method_order():
 
 
 @pytest.mark.unit
-def test_parse_file():
-    file_path = "tests/test_openapi3.yaml"
-    results_expected = (
-        "Base URL:http://petstore.swagger.io,https://api.example.com\nPath1: "
-        + "/pets\ndescription: None\nparameters: []\nmethods: \n"
-        + "get=A paged array of pets\npost=Null "
-        + "response\nPath2: /pets/{petId}\ndescription: None\n"
-        + "parameters: []\nmethods: "
-        + "\nget=Expected response to a valid request\n"
-    )
-    openapi_parser_test = OpenAPI3Parser()
-    results = openapi_parser_test.parse_file(file_path)
-    assert results == results_expected
+def test_parse_file_keeps_contracts_and_composed_urls():
+    """Every operation keeps its parameters, request body, all responses and
+    the URL each server composes with the path."""
+    results = OpenAPI3Parser().parse_file("tests/test_openapi3.yaml")
+
+    assert "OpenAPI 3.0.0: Swagger Petstore 1.0.0" in results
+    assert "URL: http://petstore.swagger.io/v1/pets" in results
+    assert "URL: https://api.example.com/v1/resource/pets/{petId}" in results
+    assert "Endpoint: GET /pets" in results
+    assert "Endpoint: POST /pets" in results
+    assert "- limit (query, optional)" in results
+    assert "integer format=int32 maximum=100" in results
+    assert "- petId (path, required): The id of the pet to retrieve string" in results
+    assert "- 200: A paged array of pets" in results
+    assert "- 201: Null response" in results
+    assert "- 200: Expected response to a valid request" in results
+    assert "Pets: array<Pet{" in results
+    assert "Header x-next:" in results
 
 
 if __name__ == "__main__":
