@@ -37,7 +37,13 @@ export const DEFAULT_PRESCREEN = {
   model: null as string | null,
   batch_size: 10,
   max_keep: 8,
+  batch_token_budget: 16000,
 };
+
+// Bounds of the per-call token budget (backend MIN/MAX_BATCH_TOKEN_BUDGET).
+export const MIN_BATCH_TOKEN_BUDGET = 512;
+export const MAX_BATCH_TOKEN_BUDGET = 128000;
+export const DEFAULT_BATCH_TOKEN_BUDGET = 16000;
 
 // The relevance model scores at most this many candidates in its one call
 // (backend DECISION_MAX_CANDIDATES), and this many when a source sets none
@@ -173,6 +179,8 @@ export type RetrievalOptionsValue = {
       model: string | null;
       batch_size: number;
       max_keep: number;
+      // Prompt tokens one screening call may carry; long chunks are windowed.
+      batch_token_budget: number;
     };
     reranker: {
       mode: RelevanceMode;
@@ -357,6 +365,8 @@ export function configToOptions(config?: SourceConfig): RetrievalOptionsValue {
         model: prescreen?.model ?? DEFAULT_PRESCREEN.model,
         batch_size: prescreen?.batch_size ?? DEFAULT_PRESCREEN.batch_size,
         max_keep: prescreen?.max_keep ?? DEFAULT_PRESCREEN.max_keep,
+        batch_token_budget:
+          prescreen?.batch_token_budget ?? DEFAULT_PRESCREEN.batch_token_budget,
       },
       reranker: {
         mode:
@@ -422,6 +432,7 @@ export function optionsToConfig(value: RetrievalOptionsValue): SourceConfig {
             model: ps.model?.trim() ? ps.model.trim() : null,
             batch_size: ps.batch_size,
             max_keep: ps.max_keep,
+            batch_token_budget: ps.batch_token_budget,
           }
         : null,
       reranker:
@@ -889,6 +900,26 @@ export default function RetrievalOptions({
             onChange={(e) =>
               setPrescreen({
                 batch_size: Math.max(1, Number(e.target.value) || 1),
+              })
+            }
+          />
+          <Input
+            type="number"
+            min={MIN_BATCH_TOKEN_BUDGET}
+            max={MAX_BATCH_TOKEN_BUDGET}
+            step={1000}
+            label={tr('prescreen.batchTokenBudget')}
+            value={String(prescreen.batch_token_budget)}
+            disabled={disabled}
+            onChange={(e) =>
+              setPrescreen({
+                batch_token_budget: Math.min(
+                  MAX_BATCH_TOKEN_BUDGET,
+                  Math.max(
+                    MIN_BATCH_TOKEN_BUDGET,
+                    Number(e.target.value) || DEFAULT_BATCH_TOKEN_BUDGET,
+                  ),
+                ),
               })
             }
           />

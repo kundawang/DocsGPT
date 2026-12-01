@@ -4503,6 +4503,7 @@
         },
         "prescreen": {
           "batchSize": "批次大小",
+          "batchTokenBudget": "每次呼叫的 token 預算",
           "candidateK": "擷取候選數",
           "enable": "LLM 篩選",
           "exclusiveHint": "它可取代相關度：開啟其中一項會關閉另一項。",

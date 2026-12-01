@@ -4703,6 +4703,7 @@
         },
         "prescreen": {
           "batchSize": "Taille de lot",
+          "batchTokenBudget": "Budget de jetons par appel",
           "candidateK": "Candidats à récupérer",
           "enable": "Présélection par LLM",
           "exclusiveHint": "Elle remplace la pertinence : activer l’une désactive l’autre.",

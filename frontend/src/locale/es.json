@@ -4703,6 +4703,7 @@
         },
         "prescreen": {
           "batchSize": "Tamaño de lote",
+          "batchTokenBudget": "Presupuesto de tokens por llamada",
           "candidateK": "Candidatos a obtener",
           "enable": "Preselección con LLM",
           "exclusiveHint": "Sustituye a la relevancia: al activar una, se desactiva la otra.",

@@ -4558,6 +4558,7 @@
         },
         "prescreen": {
           "batchSize": "Batch size",
+          "batchTokenBudget": "Prompt token budget per call",
           "candidateK": "Candidates to fetch",
           "enable": "LLM screening",
           "exclusiveHint": "It replaces relevance: turning one on turns the other off.",

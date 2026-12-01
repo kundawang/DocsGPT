@@ -24,6 +24,14 @@ DECISION_MAX_CANDIDATES = 100
 #: Candidates a source's relevance fetches and scores when its ``reranker.candidate_k`` is unset.
 DEFAULT_CANDIDATE_K = 20
 
+#: Prompt tokens one prescreen call may carry when ``batch_token_budget`` is unset: room for the
+#: system prompt, the query and a batch of ordinary chunks (10 × the default 1,250-token chunk).
+DEFAULT_BATCH_TOKEN_BUDGET = 16000
+#: Smallest ``batch_token_budget``: enough for the system prompt and one chunk's representative window.
+MIN_BATCH_TOKEN_BUDGET = 512
+#: Largest ``batch_token_budget``; above this a screening call is not a screening call.
+MAX_BATCH_TOKEN_BUDGET = 128000
+
 #: Why a retrieval config with both ``reranker`` and ``prescreen`` is refused; routes show it as it is.
 RELEVANCE_OR_PRESCREEN = (
     "Relevance and LLM screening cannot both be on: set reranker or prescreen, not both."
@@ -55,8 +63,12 @@ class PreScreenConfig(BaseModel):
     A base retriever fetches ``candidate_k`` candidates, an LLM screens them in
     batches of ``batch_size``, and at most ``max_keep`` survivors pass to the
     answer. ``model`` is optional; when None the stage reuses the request's
-    resolved model. This is a query-time LLM cost, so it stays opt-in. A stored
-    ``backend: "llm"`` (the only screening there is) is accepted and dropped.
+    resolved model. ``batch_token_budget`` is the most prompt tokens one
+    screening call may carry (chunks are shown as representative windows and a
+    batch is split when it would overflow), so a very long web page cannot make
+    a batch exceed the model's window. This is a query-time LLM cost, so it stays
+    opt-in. A stored ``backend: "llm"`` (the only screening there is) is accepted
+    and dropped.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -65,6 +77,8 @@ class PreScreenConfig(BaseModel):
     model: Optional[str] = None  # None → reuse the resolved request model
     batch_size: int = 10  # candidates per LLM screening call
     max_keep: int = 8  # survivors kept after screening
+    # Prompt tokens one screening call may carry, system prompt included.
+    batch_token_budget: int = DEFAULT_BATCH_TOKEN_BUDGET
 
     @model_validator(mode="before")
     @classmethod
@@ -80,6 +94,15 @@ class PreScreenConfig(BaseModel):
             raise ValueError("must be >= 1")
         if value > 500:
             raise ValueError("must be <= 500")
+        return value
+
+    @field_validator("batch_token_budget")
+    @classmethod
+    def _bounded_batch_token_budget(cls, value: int) -> int:
+        if value < MIN_BATCH_TOKEN_BUDGET:
+            raise ValueError(f"must be >= {MIN_BATCH_TOKEN_BUDGET}")
+        if value > MAX_BATCH_TOKEN_BUDGET:
+            raise ValueError(f"must be <= {MAX_BATCH_TOKEN_BUDGET}")
         return value
 
     @model_validator(mode="after")

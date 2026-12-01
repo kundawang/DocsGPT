@@ -4503,6 +4503,7 @@
         },
         "prescreen": {
           "batchSize": "バッチサイズ",
+          "batchTokenBudget": "呼び出しあたりのトークン予算",
           "candidateK": "取得する候補数",
           "enable": "LLM による選別",
           "exclusiveHint": "関連度の代わりに使う機能です。一方をオンにすると、もう一方はオフになります。",

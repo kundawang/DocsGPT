@@ -155,6 +155,7 @@ class TestPreScreenConfig:
         assert ps.model is None
         assert ps.batch_size == 10
         assert ps.max_keep == 8
+        assert ps.batch_token_budget == 16000
 
     def test_max_keep_must_not_exceed_candidate_k(self):
         with pytest.raises(ValidationError):
@@ -165,6 +166,15 @@ class TestPreScreenConfig:
             PreScreenConfig(candidate_k=0)
         with pytest.raises(ValidationError):
             PreScreenConfig(batch_size=1000)
+
+    @pytest.mark.parametrize("budget", [0, 511, 128001])
+    def test_the_token_budget_is_bounded(self, budget):
+        with pytest.raises(ValidationError):
+            PreScreenConfig(batch_token_budget=budget)
+
+    def test_a_custom_token_budget_survives_a_round_trip(self):
+        ps = PreScreenConfig(batch_token_budget=4000)
+        assert PreScreenConfig.model_validate(ps.model_dump()).batch_token_budget == 4000
 
     def test_prescreen_default_off(self):
         assert RetrievalConfig().prescreen is None
@@ -196,10 +206,11 @@ class TestPreScreenConfig:
 @pytest.mark.unit
 class TestPrescreenIsLlmOnly:
     def test_a_stored_llm_backend_still_validates(self):
+        filled = {"candidate_k": 40, "model": None, "batch_size": 10, "max_keep": 8, "batch_token_budget": 16000}
         ps = PreScreenConfig.model_validate({"backend": "llm", "candidate_k": 40, "max_keep": 8})
-        assert ps.model_dump() == {"candidate_k": 40, "model": None, "batch_size": 10, "max_keep": 8}
+        assert ps.model_dump() == filled
         cfg = SourceConfig.parse({"retrieval": {"prescreen": {"backend": "llm", "candidate_k": 40}}})
-        assert cfg.retrieval.prescreen == {"candidate_k": 40, "model": None, "batch_size": 10, "max_keep": 8}
+        assert cfg.retrieval.prescreen == filled
         assert RetrievalConfig(prescreen={"backend": "llm"}).prescreen_config().candidate_k == 40
 
     @pytest.mark.parametrize("bad", [{"backend": "decision"}, {"min_relevance": 0.3}])

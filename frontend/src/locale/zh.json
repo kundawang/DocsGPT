@@ -4501,6 +4501,7 @@
         },
         "prescreen": {
           "batchSize": "批处理大小",
+          "batchTokenBudget": "每次调用的 token 预算",
           "candidateK": "获取的候选数量",
           "enable": "LLM 筛选",
           "exclusiveHint": "它可替代相关度：开启其中一项会关闭另一项。",

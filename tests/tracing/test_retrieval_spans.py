@@ -138,7 +138,7 @@ class TestPrescreen:
 
         def fake_gen(**_kwargs):
             with tracing.span(tracing.KIND_LLM, "chat m"):
-                return '{"keep": [0]}'
+                return '{"keep": [0, 1]}'
 
         llm.gen.side_effect = fake_gen
         stage._build_llm = lambda: llm

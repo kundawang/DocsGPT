@@ -206,7 +206,7 @@ class Dispatcher(BaseRetriever):
             ps = retrieval.prescreen_config()
             if ps is None:
                 return None
-            return ps.max_keep, ps.batch_size, ps.model
+            return ps.max_keep, ps.batch_size, ps.model, ps.batch_token_budget
 
         def new_group(key: str, mode: str) -> Dict[str, Any]:
             return {

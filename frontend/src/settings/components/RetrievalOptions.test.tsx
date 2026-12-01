@@ -133,11 +133,13 @@ describe('optionsToConfig (write path)', () => {
       model: '  ', // whitespace -> null
       batch_size: 7,
       max_keep: 6,
+      batch_token_budget: 4000,
     };
     const ps = optionsToConfig(v).retrieval?.prescreen;
     expect(ps).not.toBe(null);
     expect(ps?.model).toBe(null);
     expect(ps?.candidate_k).toBe(30);
+    expect(ps?.batch_token_budget).toBe(4000);
 
     v.retrieval.prescreen.model = '  gpt-x  ';
     expect(optionsToConfig(v).retrieval?.prescreen?.model).toBe('gpt-x');
@@ -173,6 +175,7 @@ describe('round-trip configToOptions(optionsToConfig(x)) == x', () => {
           model: 'gpt-x',
           batch_size: 5,
           max_keep: 10,
+          batch_token_budget: 8000,
         },
         reranker: { mode: 'off', min_relevance: 0.3, candidate_k: null },
         graph: {
@@ -270,6 +273,7 @@ describe('isPrescreenConfigValid', () => {
       model: null,
       batch_size: 10,
       max_keep,
+      batch_token_budget: 16000,
     };
     return v;
   };
@@ -387,6 +391,7 @@ describe('relevance settings', () => {
       model: null,
       batch_size: 10,
       max_keep: 8,
+      batch_token_budget: 16000,
     });
   });
 

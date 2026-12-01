@@ -30,6 +30,7 @@ export type SourcePrescreenConfig = {
   model?: string | null; // null → reuse the request model
   batch_size?: number; // default 10
   max_keep?: number; // default 8, <= candidate_k
+  batch_token_budget?: number; // default 16000: prompt tokens one screening call may carry
 };
 
 // A source's relevance: its chunks scored by the relevance model, the most

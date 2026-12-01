@@ -156,6 +156,7 @@ Pre-screening adds an optional map-reduce step between retrieval and answering: 
       "candidate_k": 40,
       "batch_size": 10,
       "max_keep": 8,
+      "batch_token_budget": 16000,
       "model": null
     }
   }
@@ -167,11 +168,14 @@ Pre-screening adds an optional map-reduce step between retrieval and answering: 
 | `candidate_k` | `40` | Candidates fetched before screening. Must be `>= chunks`. |
 | `batch_size` | `10` | Candidates screened per LLM call. |
 | `max_keep` | `8` | Survivors kept after screening. Must be `<= candidate_k`. |
+| `batch_token_budget` | `16000` | Most prompt tokens one screening call may carry (system prompt included), 512–128000. The model's own window lowers it when smaller. |
 | `model` | `null` | Model used for screening. `null` reuses the request's resolved model. |
 
 The screening judges the query retrieval searched with: on a follow-up turn, the standalone rephrase rather than the raw message.
 
-A prescreen screens only the sources that set it. Sources with the same prescreen settings (`max_keep`, `batch_size` and `model`) are searched and screened together; the other sources are searched in groups of their own, each with its share of the document budget, so a prescreen's `max_keep` never cuts their chunks.
+A batch is bounded by both `batch_size` and `batch_token_budget`, so one very long chunk (a whole web page retrieved as a single block) cannot push a call past the model's window. A chunk too long for its share of the budget is shown as its first tokens (title and headings) plus the later window that shares the most words with the query, with an explicit `[... N tokens omitted ...]` marker where text was cut; a Japanese or Chinese query matches on its individual characters. Every chunk keeps a stable number — its position among the candidates — so the model's answer maps back to the same document however the batches were split. Only the prompt is abbreviated: the retrieved chunks, and the survivors this stage returns, are never rewritten. When the budget cannot hold even one minimal chunk, the stage screens nothing and returns the candidates in retriever order, capped at `max_keep`.
+
+A prescreen screens only the sources that set it. Sources with the same prescreen settings (`max_keep`, `batch_size`, `batch_token_budget` and `model`) are searched and screened together; the other sources are searched in groups of their own, each with its share of the document budget, so a prescreen's `max_keep` never cuts their chunks.
 
 ## Relevance
 

@@ -4537,6 +4537,7 @@
         },
         "prescreen": {
           "batchSize": "Batch-Größe",
+          "batchTokenBudget": "Tokenbudget pro Aufruf",
           "candidateK": "Abzurufende Kandidaten",
           "enable": "LLM-Vorfilterung",
           "exclusiveHint": "Sie ersetzt die Relevanz: Wird eines eingeschaltet, schaltet sich das andere aus.",

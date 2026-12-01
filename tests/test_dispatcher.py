@@ -264,8 +264,13 @@ class TestDispatcherPrescreen:
         mock_vc.create_vectorstore.return_value = docsearch
 
         prescreen_llm = Mock()
-        # Keep the first index of each batch.
-        prescreen_llm.gen = Mock(return_value='{"keep": [0]}')
+        # Keep the first chunk of each batch. Numbers are the candidates' stable
+        # indexes, so they continue across batches: 0, 10, 20, 30.
+        prescreen_llm.gen = Mock(
+            side_effect=lambda **kwargs: '{"keep": [%d]}' % int(
+                kwargs["messages"][-1]["content"].split("\n[")[1].split("]")[0]
+            )
+        )
         prescreen_llm.model_id = "m"
 
         with patch(
