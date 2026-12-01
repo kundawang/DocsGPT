@@ -347,6 +347,43 @@ class TestConnectorFiles:
         assert r.status_code == 200
         assert r.json["files"][0]["name"] == "report.pdf"
 
+    def test_auth_failure_returns_reconnect_401(self, app, pg_conn):
+        """A terminal ConnectorAuthError while listing maps to an explicit reconnect result."""
+        from docsgpt.api.connector.routes import ConnectorFiles
+        from docsgpt.parser.connectors.base import ConnectorAuthError
+        from docsgpt.storage.db.repositories.connector_sessions import (
+            ConnectorSessionsRepository,
+        )
+
+        user = "u-files-auth"
+        session = ConnectorSessionsRepository(pg_conn).upsert(
+            user, "google_drive", status="authorized",
+        )
+        ConnectorSessionsRepository(pg_conn).update(
+            str(session["id"]),
+            {"session_token": "st-auth", "status": "authorized"},
+        )
+
+        fake_loader = MagicMock()
+        fake_loader.load_data.side_effect = ConnectorAuthError(
+            "Google Drive rejected the refreshed access token; reconnect the Google account."
+        )
+
+        with _patch_db(pg_conn), patch(
+            "docsgpt.api.connector.routes.ConnectorCreator.create_connector",
+            return_value=fake_loader,
+        ), app.test_request_context(
+            "/api/connectors/files",
+            method="POST",
+            json={"provider": "google_drive", "session_token": "st-auth"},
+        ):
+            from flask import request
+            request.decoded_token = {"sub": user}
+            r = ConnectorFiles().post()
+        assert r.status_code == 401
+        assert r.json["reconnect"] is True
+        assert "Reconnect" in r.json["error"]
+
 
 class TestConnectorValidateSession:
     def test_returns_400_missing_fields(self, app):

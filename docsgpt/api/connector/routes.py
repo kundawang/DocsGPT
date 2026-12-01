@@ -40,6 +40,7 @@ from docsgpt.connectors.team import (
     creation_owner,
 )
 from docsgpt.core.settings import settings
+from docsgpt.parser.connectors.base import ConnectorAuthError
 from docsgpt.parser.connectors.connector_creator import ConnectorCreator
 from docsgpt.security.origins import DEV_FRONTEND_PORT, LOOPBACK_HOSTS, normalize_origin
 from docsgpt.storage.db.repositories.connector_sessions import (
@@ -641,12 +642,21 @@ class ConnectorFiles(Resource):
             has_more = bool(next_token)
 
             return make_response(jsonify({
-                "success": True, 
-                "files": files, 
-                "total": len(files), 
-                "next_page_token": next_token, 
+                "success": True,
+                "files": files,
+                "total": len(files),
+                "next_page_token": next_token,
                 "has_more": has_more
             }), 200)
+        except ConnectorAuthError:
+            # The sign-in could not be refreshed (no refresh token, the grant
+            # was rejected, or the refreshed token is still refused): tell the
+            # picker to reconnect instead of returning a generic 500/empty list.
+            current_app.logger.warning("Connector file listing needs re-authentication")
+            return make_response(
+                jsonify({"success": False, "error": "Reconnect to continue", "reconnect": True}),
+                401,
+            )
         except Exception as e:
             current_app.logger.error(f"Error loading connector files: {e}", exc_info=True)
             return make_response(jsonify({"success": False, "error": "Failed to load files"}), 500)

@@ -210,19 +210,28 @@ class TestLoadData:
         )
 
     @pytest.mark.unit
-    def test_credential_refresh_retry(self, loader):
-        """When _load_file_by_id returns None and _credential_refreshed is set, retry."""
-        loader._credential_refreshed = True
-        call_count = [0]
-        def side_effect(fid, load_content=True):
-            call_count[0] += 1
-            if call_count[0] == 1:
-                return None
-            return Document(text="c", doc_id=fid, extra_info={"file_name": "test.pdf"})
+    def test_401_retry_is_inside_load_by_id(self, loader):
+        """The refresh + single retry happens in ``_load_file_by_id``; load_data just collects."""
+        doc = Document(text="c", doc_id="f1", extra_info={"file_name": "test.pdf"})
+        loader._load_file_by_id = MagicMock(return_value=doc)
 
-        loader._load_file_by_id = MagicMock(side_effect=side_effect)
         result = loader.load_data({"file_ids": ["f1"]})
         assert len(result) == 1
+        assert result[0].doc_id == "f1"
+        # The old _credential_refreshed flag hook is gone: one call per file.
+        loader._load_file_by_id.assert_called_once_with("f1", load_content=True)
+        assert not hasattr(loader, "_credential_refreshed")
+
+    @pytest.mark.unit
+    def test_connector_auth_error_stops_the_file_batch(self, loader):
+        """A terminal auth failure (no refresh / refresh rejected) is explicit, not skipped."""
+        from docsgpt.parser.connectors.base import ConnectorAuthError
+
+        loader._load_file_by_id = MagicMock(side_effect=ConnectorAuthError("reconnect"))
+        with pytest.raises(ConnectorAuthError, match="reconnect"):
+            loader.load_data({"file_ids": ["f1", "f2"]})
+        # The first dead sign-in aborts the batch instead of trying every file.
+        assert loader._load_file_by_id.call_count == 1
 
     @pytest.mark.unit
     def test_outer_exception_raises(self, loader):
@@ -244,27 +253,102 @@ class TestLoadFileById:
         assert doc is not None
 
     @pytest.mark.unit
-    def test_http_401_refreshes_credentials(self, loader, mock_service):
-        from googleapiclient.errors import HttpError
+    def test_http_401_refreshes_and_retries_once(self, loader, mock_service):
+        """A 401 triggers one connection-service refresh and one retry of the metadata call."""
+        from docsgpt.parser.connectors.base import ConnectorAuthError  # noqa: F401
+
         resp = MagicMock()
         resp.status = 401
-        mock_service.files.return_value.get.return_value.execute.side_effect = HttpError(resp, b"unauth")
+        ok_metadata = {"id": "f1", "name": "test.txt", "mimeType": "text/plain"}
+        execute = mock_service.files.return_value.get.return_value.execute
+        execute.side_effect = [HttpError(resp, b"unauth"), ok_metadata]
 
-        with patch("google.auth.transport.requests.Request"):
-            result = loader._load_file_by_id("f1")
-        assert result is None
-        loader.credentials.refresh.assert_called_once()
+        refreshed = {"access_token": "new-at", "refresh_token": "rt", "expiry": None}
+        loader._refresh_rejected_token = MagicMock(return_value=refreshed)
+        doc = Document(text="t", doc_id="f1", extra_info={})
+        loader._process_file = MagicMock(return_value=doc)
+
+        result = loader._load_file_by_id("f1")
+
+        assert result is doc
+        # The rejected token is the one the failed request carried.
+        loader._refresh_rejected_token.assert_called_once_with("at")
+        # Exactly one original attempt + one retried attempt.
+        assert execute.call_count == 2
+        # The renewed token is applied to the credentials the client wraps.
+        assert loader.credentials.token == "new-at"
+        loader._process_file.assert_called_once_with(ok_metadata, load_content=True)
 
     @pytest.mark.unit
-    def test_http_401_no_refresh_token_raises(self, loader, mock_service):
-        from googleapiclient.errors import HttpError
+    def test_http_401_without_refresh_token_raises_auth_error(self, loader, mock_service):
+        """The connection service reports no refresh token: an explicit ConnectorAuthError."""
+        from docsgpt.connectors.service import ConnectionUnavailable
+        from docsgpt.parser.connectors.base import ConnectorAuthError
+
         resp = MagicMock()
         resp.status = 401
         mock_service.files.return_value.get.return_value.execute.side_effect = HttpError(resp, b"unauth")
-        loader.credentials.refresh_token = None
+        loader._refresh_rejected_token = MagicMock(
+            side_effect=ConnectionUnavailable(
+                "The sign-in expired and cannot be renewed. Reconnect to continue.",
+                connection_id="conn-1",
+            )
+        )
 
-        with pytest.raises(ValueError, match="missing refresh_token"):
+        with pytest.raises(ConnectorAuthError) as excinfo:
             loader._load_file_by_id("f1")
+        assert isinstance(excinfo.value.__cause__, ConnectionUnavailable)
+        # The original 401 request was not retried after the failed refresh.
+        assert mock_service.files.return_value.get.return_value.execute.call_count == 1
+
+    @pytest.mark.unit
+    def test_http_401_refresh_failure_raises_auth_error(self, loader, mock_service):
+        """A refresh that fails (grant rejected / provider error) is an explicit auth error."""
+        from docsgpt.connectors.service import ConnectionUnavailable
+        from docsgpt.parser.connectors.base import ConnectorAuthError
+
+        resp = MagicMock()
+        resp.status = 401
+        mock_service.files.return_value.get.return_value.execute.side_effect = HttpError(resp, b"unauth")
+        loader._refresh_rejected_token = MagicMock(
+            side_effect=ConnectionUnavailable("The provider rejected the stored sign-in: RefreshError")
+        )
+
+        with pytest.raises(ConnectorAuthError):
+            loader._load_file_by_id("f1")
+
+    @pytest.mark.unit
+    def test_http_401_after_refresh_still_401_raises_auth_error(self, loader, mock_service):
+        """The single retry still answering 401 is terminal, never a refresh loop."""
+        from docsgpt.parser.connectors.base import ConnectorAuthError
+
+        resp = MagicMock()
+        resp.status = 401
+        execute = mock_service.files.return_value.get.return_value.execute
+        execute.side_effect = HttpError(resp, b"still unauth")
+        loader._refresh_rejected_token = MagicMock(
+            return_value={"access_token": "new-at", "refresh_token": "rt"}
+        )
+
+        with pytest.raises(ConnectorAuthError):
+            loader._load_file_by_id("f1")
+        assert execute.call_count == 2
+        loader._refresh_rejected_token.assert_called_once_with("at")
+
+    @pytest.mark.unit
+    def test_http_403_is_not_refreshed_and_returns_none(self, loader, mock_service):
+        """A permission refusal (403) is not a refreshable auth error: no refresh, file reported as None."""
+        resp = MagicMock()
+        resp.status = 403
+        resp_reason = _http_error(403, "insufficientFilePermissions")
+        mock_service.files.return_value.get.return_value.execute.side_effect = resp_reason
+        loader._refresh_rejected_token = MagicMock()
+
+        result = loader._load_file_by_id("f1")
+
+        assert result is None
+        loader._refresh_rejected_token.assert_not_called()
+        assert mock_service.files.return_value.get.return_value.execute.call_count == 1
 
     @pytest.mark.unit
     def test_http_500_returns_none(self, loader, mock_service):
@@ -291,19 +375,6 @@ class TestLoadFileById:
         loader._process_file = MagicMock(return_value=None)
         loader._load_file_by_id("f1")
         loader.auth.build_drive_service.assert_called()
-
-    @pytest.mark.unit
-    def test_http_401_refresh_failure_raises(self, loader, mock_service):
-        from googleapiclient.errors import HttpError
-        resp = MagicMock()
-        resp.status = 401
-        mock_service.files.return_value.get.return_value.execute.side_effect = HttpError(resp, b"unauth")
-        loader.credentials.refresh_token = "rt"
-
-        with patch("google.auth.transport.requests.Request"):
-            loader.credentials.refresh.side_effect = Exception("refresh broke")
-            with pytest.raises(ValueError, match="could not be refreshed"):
-                loader._load_file_by_id("f1")
 
 
 class TestListItemsInParent:
@@ -511,91 +582,65 @@ class TestDownloadFileContent:
         assert result is None
 
     @pytest.mark.unit
-    def test_no_access_token_with_refresh(self, loader):
-        loader.credentials.token = None
-        loader.credentials.refresh_token = "rt"
-        loader.credentials.expired = False
+    def test_download_401_refreshes_and_retries_the_download_once(self, loader, mock_service):
+        """A 401 from the chunk loop refreshes and replays the whole download once."""
+        resp = MagicMock()
+        resp.status = 401
+        mock_request = MagicMock()
+        mock_service.files.return_value.get_media.return_value = mock_request
+        loader._refresh_rejected_token = MagicMock(
+            return_value={"access_token": "new-at", "refresh_token": "rt"}
+        )
 
-        with patch("google.auth.transport.requests.Request"):
-            loader.credentials.refresh = MagicMock()
-            # After refresh, set token
-            def set_token(req):
-                loader.credentials.token = "new_at"
-            loader.credentials.refresh.side_effect = set_token
-            loader._ensure_service = MagicMock()
-            loader.service.files.return_value.get_media.return_value = MagicMock()
+        with patch("docsgpt.parser.connectors.google_drive.loader.MediaIoBaseDownload") as MockDownload:
+            mock_dl = MagicMock()
+            mock_dl.next_chunk.side_effect = [HttpError(resp, b"unauth"), (None, True)]
+            MockDownload.return_value = mock_dl
+            with patch("io.BytesIO") as MockBytesIO:
+                mock_bio = MagicMock()
+                mock_bio.getvalue.return_value = b"after-refresh"
+                MockBytesIO.return_value = mock_bio
+                content = loader._download_file_content("f1", "text/plain")
 
-            with patch("docsgpt.parser.connectors.google_drive.loader.MediaIoBaseDownload") as MockDownload:
-                mock_dl = MagicMock()
-                mock_dl.next_chunk.return_value = (None, True)
-                MockDownload.return_value = mock_dl
-                with patch("io.BytesIO") as MockBytesIO:
-                    mock_bio = MagicMock()
-                    mock_bio.getvalue.return_value = b"data"
-                    MockBytesIO.return_value = mock_bio
-                    content = loader._download_file_content("f1", "text/plain")
-
-        assert content == "data"
-
-    @pytest.mark.unit
-    def test_no_access_token_no_refresh_raises(self, loader):
-        loader.credentials.token = None
-        loader.credentials.refresh_token = None
-        with pytest.raises(ValueError, match="missing refresh_token"):
-            loader._download_file_content("f1", "text/plain")
+        assert content == "after-refresh"
+        loader._refresh_rejected_token.assert_called_once_with("at")
+        assert mock_dl.next_chunk.call_count == 2
+        # Two download attempts: the failed one and the retried one.
+        assert MockDownload.call_count == 2
 
     @pytest.mark.unit
-    def test_no_token_refresh_fails_raises(self, loader):
-        loader.credentials.token = None
-        loader.credentials.refresh_token = "rt"
-        with patch("google.auth.transport.requests.Request"):
-            loader.credentials.refresh.side_effect = Exception("fail")
-            with pytest.raises(ValueError, match="missing or invalid refresh_token"):
+    def test_download_401_refresh_failure_raises_auth_error(self, loader, mock_service):
+        from docsgpt.connectors.service import ConnectionUnavailable
+        from docsgpt.parser.connectors.base import ConnectorAuthError
+
+        resp = MagicMock()
+        resp.status = 401
+        mock_service.files.return_value.get_media.return_value = MagicMock()
+        loader._refresh_rejected_token = MagicMock(
+            side_effect=ConnectionUnavailable("cannot renew", connection_id="conn-1")
+        )
+
+        with patch("docsgpt.parser.connectors.google_drive.loader.MediaIoBaseDownload") as MockDownload:
+            mock_dl = MagicMock()
+            mock_dl.next_chunk.side_effect = HttpError(resp, b"unauth")
+            MockDownload.return_value = mock_dl
+            with pytest.raises(ConnectorAuthError):
                 loader._download_file_content("f1", "text/plain")
 
     @pytest.mark.unit
-    def test_expired_credentials_refresh(self, loader):
-        loader.credentials.token = "at"
-        loader.credentials.expired = True
-        loader.credentials.refresh_token = "rt"
+    def test_download_403_is_a_plain_failure_without_refresh(self, loader, mock_service):
+        """A download 403 (permission) is returned as None by the content helper; no refresh."""
+        mock_service.files.return_value.get_media.return_value = MagicMock()
+        loader._refresh_rejected_token = MagicMock()
 
-        with patch("google.auth.transport.requests.Request"):
-            loader.credentials.refresh = MagicMock()
-            def fix_expired(req):
-                loader.credentials.expired = False
-            loader.credentials.refresh.side_effect = fix_expired
-            loader._ensure_service = MagicMock()
-            loader.service.files.return_value.get_media.return_value = MagicMock()
+        with patch("docsgpt.parser.connectors.google_drive.loader.MediaIoBaseDownload") as MockDownload:
+            mock_dl = MagicMock()
+            mock_dl.next_chunk.side_effect = _http_error(403, "insufficientFilePermissions")
+            MockDownload.return_value = mock_dl
+            result = loader._download_file_content("f1", "text/plain")
 
-            with patch("docsgpt.parser.connectors.google_drive.loader.MediaIoBaseDownload") as MockDownload:
-                mock_dl = MagicMock()
-                mock_dl.next_chunk.return_value = (None, True)
-                MockDownload.return_value = mock_dl
-                with patch("io.BytesIO") as MockBytesIO:
-                    mock_bio = MagicMock()
-                    mock_bio.getvalue.return_value = b"ok"
-                    MockBytesIO.return_value = mock_bio
-                    content = loader._download_file_content("f1", "text/plain")
-
-        assert content == "ok"
-
-    @pytest.mark.unit
-    def test_expired_no_refresh_token_raises(self, loader):
-        loader.credentials.token = "at"
-        loader.credentials.expired = True
-        loader.credentials.refresh_token = None
-        with pytest.raises(ValueError, match="missing refresh_token"):
-            loader._download_file_content("f1", "text/plain")
-
-    @pytest.mark.unit
-    def test_expired_refresh_fails_raises(self, loader):
-        loader.credentials.token = "at"
-        loader.credentials.expired = True
-        loader.credentials.refresh_token = "rt"
-        with patch("google.auth.transport.requests.Request"):
-            loader.credentials.refresh.side_effect = Exception("fail")
-            with pytest.raises(ValueError, match="expired credentials"):
-                loader._download_file_content("f1", "text/plain")
+        assert result is None
+        loader._refresh_rejected_token.assert_not_called()
 
     @pytest.mark.unit
     def test_http_error_during_download_chunk_returns_none(self, loader, mock_service):
@@ -628,47 +673,6 @@ class TestDownloadFileContent:
                 MockBytesIO.return_value = MagicMock()
                 result = loader._download_file_content("f1", "text/plain")
         assert result is None
-
-    @pytest.mark.unit
-    def test_http_401_during_download_refreshes_and_returns_none(self, loader, mock_service):
-        from googleapiclient.errors import HttpError
-        resp = MagicMock()
-        resp.status = 401
-
-        mock_service.files.return_value.get_media.side_effect = HttpError(resp, b"unauth")
-        loader.credentials.refresh_token = "rt"
-
-        with patch("google.auth.transport.requests.Request"):
-            loader.credentials.refresh = MagicMock()
-            loader._ensure_service = MagicMock()
-            result = loader._download_file_content("f1", "text/plain")
-
-        assert result is None
-        assert loader._credential_refreshed is True
-
-    @pytest.mark.unit
-    def test_http_401_no_refresh_token_raises(self, loader, mock_service):
-        from googleapiclient.errors import HttpError
-        resp = MagicMock()
-        resp.status = 401
-        mock_service.files.return_value.get_media.side_effect = HttpError(resp, b"unauth")
-        loader.credentials.refresh_token = None
-
-        with pytest.raises(ValueError, match="missing refresh_token"):
-            loader._download_file_content("f1", "text/plain")
-
-    @pytest.mark.unit
-    def test_http_401_refresh_fails_raises(self, loader, mock_service):
-        from googleapiclient.errors import HttpError
-        resp = MagicMock()
-        resp.status = 401
-        mock_service.files.return_value.get_media.side_effect = HttpError(resp, b"unauth")
-        loader.credentials.refresh_token = "rt"
-
-        with patch("google.auth.transport.requests.Request"):
-            loader.credentials.refresh.side_effect = Exception("refresh fail")
-            with pytest.raises(ValueError, match="could not be refreshed"):
-                loader._download_file_content("f1", "text/plain")
 
     @pytest.mark.unit
     def test_http_500_returns_none(self, loader, mock_service):
@@ -1531,3 +1535,413 @@ class TestListSelection:
         assert {k: v["kind"] for k, v in result["failures"].items()} == {
             "f1": "transient", "big": "permanent", "unknown": "transient",
         }
+
+
+# ---------------------------------------------------------------------------
+# Acceptance: expired-token recovery, persistent 403, mixed selections and
+# shared folders. These pin the unified refresh + single-retry behaviour the
+# connector sync relies on: no file is silently lost and none is indexed twice.
+# ---------------------------------------------------------------------------
+
+
+class _AuthFlakeDrive(FakeDrive):
+    """A :class:`FakeDrive` whose first matching user-client call raises 401 once.
+
+    The 401 is raised while building the request (before ``execute``), so the
+    loader's auth-retry wrapper refreshes and rebuilds the call; the replay
+    then sees the healthy in-memory tree.
+    """
+
+    def __init__(self, items, *, flake=None, **kwargs):
+        super().__init__(items, **kwargs)
+        self._flake = flake  # ("get", file_id) or ("list", parent_id)
+        self._flake_fired = False
+
+    def _maybe_flake(self, kind, key):
+        if self._flake is not None and not self._flake_fired and self._flake == (kind, key):
+            self._flake_fired = True
+            raise _http_error(401, "authError")
+
+    def get(self, fileId, fields, supportsAllDrives):
+        self._maybe_flake("get", fileId)
+        return super().get(fileId, fields, supportsAllDrives)
+
+    def list(self, q, fields, pageToken, pageSize, supportsAllDrives, includeItemsFromAllDrives, **kwargs):
+        parent = q.split("'")[1]
+        self._maybe_flake("list", parent)
+        return super().list(q, fields, pageToken, pageSize, supportsAllDrives,
+                            includeItemsFromAllDrives, **kwargs)
+
+
+@pytest.fixture
+def flake_drive_loader():
+    """A ``drive_loader``-style builder with the connection refresh mocked."""
+    def build(items, *, flake=None, refresh_return=None, **kwargs):
+        drive = _AuthFlakeDrive(items, flake=flake, **kwargs)
+        FakeDownloader.drive = drive
+        loader = _make_loader(drive.service)
+        loader._refresh_rejected_token = MagicMock(
+            return_value=refresh_return or {"access_token": "new-at", "refresh_token": "rt"}
+        )
+        return loader, drive
+
+    with patch("docsgpt.parser.connectors.google_drive.loader.MediaIoBaseDownload", FakeDownloader):
+        yield build
+
+
+class TestTokenRefreshAcceptance:
+    """The four simulations from the bug report, end to end through the loader."""
+
+    @pytest.mark.unit
+    def test_401_then_200_by_file_id_returns_the_document_once(self, loader, mock_service):
+        """The exact reported path: file-id ingestion with a just-expired token.
+
+        The metadata call answers 401, the loader refreshes once and retries the
+        original call; the content download then succeeds. Exactly one Document
+        comes back — the refresh must not double-ingest.
+        """
+        resp = MagicMock()
+        resp.status = 401
+        metadata = {"id": "f1", "name": "report.txt", "mimeType": "text/plain"}
+        get_execute = mock_service.files.return_value.get.return_value.execute
+        get_execute.side_effect = [HttpError(resp, b"Invalid Credentials"), metadata]
+        mock_service.files.return_value.get_media.return_value = MagicMock()
+        loader._refresh_rejected_token = MagicMock(
+            return_value={"access_token": "new-at", "refresh_token": "rt"}
+        )
+
+        with patch("docsgpt.parser.connectors.google_drive.loader.MediaIoBaseDownload") as MockDownload:
+            mock_dl = MagicMock()
+            mock_dl.next_chunk.return_value = (None, True)
+            MockDownload.return_value = mock_dl
+            with patch("io.BytesIO") as MockBytesIO:
+                mock_bio = MagicMock()
+                mock_bio.getvalue.return_value = b"report body"
+                MockBytesIO.return_value = mock_bio
+                documents = loader.load_data({"file_ids": ["f1"]})
+
+        assert len(documents) == 1
+        assert documents[0].doc_id == "f1"
+        assert documents[0].text == "report body"
+        loader._refresh_rejected_token.assert_called_once_with("at")
+        assert get_execute.call_count == 2
+        # The download ran once with the renewed sign-in (no 401 on it).
+        assert mock_dl.next_chunk.call_count == 1
+
+    @pytest.mark.unit
+    def test_persistent_403_is_an_explicit_failure_and_never_refreshes(
+        self, flake_drive_loader, tmp_path, caplog,
+    ):
+        """A file Google keeps refusing with 403 is reported per file; the others land."""
+        import logging
+
+        loader, drive = flake_drive_loader(
+            {
+                "ok": {"name": "ok.txt", "mimeType": "text/plain"},
+                "locked": {"name": "locked.pdf", "mimeType": "application/pdf"},
+            },
+            contents={"ok": b"fine"},
+            errors={"locked": _http_error(403, "insufficientFilePermissions")},
+        )
+        with caplog.at_level(logging.DEBUG):
+            result = loader.download_to_directory(
+                str(tmp_path), {"file_ids": ["ok", "locked"]}
+            )
+
+        assert result["files_downloaded"] == 1
+        assert _files(tmp_path) == ["ok.txt"]
+        assert set(result["failures"]) == {"locked"}
+        assert result["failures"]["locked"]["kind"] == "transient"
+        assert "403" in result["failures"]["locked"]["error"]
+        # Permission refusals must not spend a token refresh.
+        loader._refresh_rejected_token.assert_not_called()
+        assert drive.media_calls == ["ok", "locked"]
+        # The refusal is logged with its status code and reason, not the body/token.
+        assert "403" in caplog.text
+        assert "insufficientFilePermissions" in caplog.text
+
+    @pytest.mark.unit
+    def test_mixed_multi_file_recovers_one_refuses_one_and_loses_nothing(
+        self, flake_drive_loader, tmp_path,
+    ):
+        """One 401-recovered file, two healthy files, a download-403 and a metadata-403."""
+        items = {
+            "f-rec": {"name": "recover.txt", "mimeType": "text/plain"},
+            "f-ok1": {"name": "ok1.pdf", "mimeType": "application/pdf"},
+            "f-ok2": {"name": "ok2.txt", "mimeType": "text/plain"},
+            "f-locked-dl": {"name": "locked.pdf", "mimeType": "application/pdf"},
+            "f-locked-meta": {"name": "meta-locked.txt", "mimeType": "text/plain"},
+        }
+        contents = {"f-rec": b"recovered", "f-ok1": b"one", "f-ok2": b"two"}
+        loader, drive = flake_drive_loader(
+            items,
+            flake=("get", "f-rec"),
+            contents=contents,
+            errors={"f-locked-dl": _http_error(403, "insufficientFilePermissions")},
+            get_errors={"f-locked-meta": _http_error(403, "forbidden")},
+        )
+        config = {"file_ids": ["f-rec", "f-ok1", "f-ok2", "f-locked-dl", "f-locked-meta"]}
+
+        result = loader.download_to_directory(str(tmp_path), config)
+
+        assert result["files_downloaded"] == 3
+        assert _files(tmp_path) == ["ok1.pdf", "ok2.txt", "recover.txt"]
+        assert {(tmp_path / name).read_bytes() for name in _files(tmp_path)} == {
+            b"one", b"two", b"recovered",
+        }
+        # Only the download refusal gets a structured failure entry; the
+        # metadata refusal is counted as a skipped (permanently unreadable) item.
+        assert set(result["failures"]) == {"f-locked-dl"}
+        assert result["failures"]["f-locked-dl"]["kind"] == "transient"
+        assert result["files_skipped"] == 2
+        assert result["files_failed"] == 0
+        # Exactly one refresh, for the one 401; 403s do not refresh.
+        loader._refresh_rejected_token.assert_called_once_with("at")
+        # Every file's media was requested at most once; the refused one too.
+        assert sorted(drive.media_calls) == ["f-locked-dl", "f-ok1", "f-ok2", "f-rec"]
+        assert {fid: drive.media_calls.count(fid) for fid in drive.media_calls} == {
+            "f-locked-dl": 1, "f-ok1": 1, "f-ok2": 1, "f-rec": 1,
+        }
+        # Three distinct paths -> three distinct ids: no duplicate indexing.
+        assert sorted(result["file_ids"].values()) == ["f-ok1", "f-ok2", "f-rec"]
+        assert len(set(result["file_ids"].values())) == 3
+
+    @pytest.mark.unit
+    def test_incremental_list_and_download_mixed_selection_has_no_duplicates(
+        self, flake_drive_loader, tmp_path,
+    ):
+        """The sync path: list_selection (401 on the first listing) then download_files."""
+        tree = {
+            "root": {"name": "R", "mimeType": FOLDER},
+            "f1": {"name": "a.txt", "mimeType": "text/plain", "parent": "root",
+                   "modifiedTime": "2026-10-01T00:00:00Z"},
+            "f2": {"name": "b.txt", "mimeType": "text/plain", "parent": "root",
+                   "modifiedTime": "2026-10-02T00:00:00Z"},
+            "f3": {"name": "c.txt", "mimeType": "text/plain", "parent": "root"},
+        }
+        loader, drive = flake_drive_loader(
+            tree, flake=("list", "root"), contents={"f1": b"a", "f2": b"b", "f3": b"c"}
+        )
+        config = {"folder_ids": ["root"], "recursive": True}
+
+        listing = loader.list_selection(config)
+        assert listing.complete
+        assert sorted(e.id for e in listing.entries) == ["f1", "f2", "f3"]
+        assert len({e.path for e in listing.entries}) == 3
+
+        result = loader.download_files(str(tmp_path), ["f1", "f2", "f3"])
+        assert result["files_downloaded"] == 3
+        assert _files(tmp_path) == [os.path.join("R", "a.txt"),
+                                    os.path.join("R", "b.txt"),
+                                    os.path.join("R", "c.txt")]
+        assert sorted(drive.media_calls) == ["f1", "f2", "f3"]
+        loader._refresh_rejected_token.assert_called_once_with("at")
+
+    @pytest.mark.unit
+    def test_shared_folder_401_recovers_and_every_file_lands_once(
+        self, flake_drive_loader, tmp_path,
+    ):
+        """A shared/recursive folder whose first listing is 401: refresh, retry, walk all."""
+        tree = {
+            "root": {"name": "Reports", "mimeType": FOLDER},
+            "sub": {"name": "2026", "mimeType": FOLDER, "parent": "root"},
+            "f1": {"name": "q1.pdf", "mimeType": "application/pdf", "parent": "root"},
+            "f2": {"name": "q2.txt", "mimeType": "text/plain", "parent": "sub"},
+        }
+        loader, drive = flake_drive_loader(
+            tree, flake=("list", "root"), contents={"f1": b"pdf", "f2": b"txt"}
+        )
+
+        result = loader.download_to_directory(str(tmp_path), {"folder_ids": ["root"]})
+
+        assert result["files_downloaded"] == 2
+        assert _files(tmp_path) == ["Reports/2026/q2.txt", "Reports/q1.pdf"]
+        assert sorted(drive.media_calls) == ["f1", "f2"]
+        assert drive.media_calls.count("f1") == 1 and drive.media_calls.count("f2") == 1
+        # The failed root listing is retried once; the subfolder listing follows.
+        assert [c["parent"] for c in drive.list_calls] == ["root", "sub"]
+        loader._refresh_rejected_token.assert_called_once_with("at")
+
+    @pytest.mark.unit
+    def test_shared_folder_read_through_service_account_keeps_working_when_user_token_401s(
+        self, scoped_loader, tmp_path,
+    ):
+        """drive.file sign-in: the picked folder is read by the service account.
+
+        The user's own sign-in still answers the picked folder metadata with 401
+        and is refreshed once; the service-account listing/downloads are not
+        routed through the user refresh and every shared file lands once.
+        """
+        loader, user, sa = scoped_loader({"root": REPORTS["root"]}, REPORTS)
+        loader._refresh_rejected_token = MagicMock(
+            return_value={"access_token": "new-at", "refresh_token": "rt"}
+        )
+        original_get = user.get
+        state = {"fired": False}
+
+        def flaky_get(fileId, fields, supportsAllDrives):
+            if fileId == "root" and not state["fired"]:
+                state["fired"] = True
+                raise _http_error(401, "authError")
+            return original_get(fileId=fileId, fields=fields, supportsAllDrives=supportsAllDrives)
+
+        user.get = flaky_get
+
+        result = loader.download_to_directory(str(tmp_path), {"folder_ids": ["root"]})
+
+        assert result["files_downloaded"] == 2
+        assert _files(tmp_path) == ["Reports/2026/q2.pdf", "Reports/q1.pdf"]
+        assert [c["parent"] for c in sa.list_calls] == ["root", "sub"]
+        assert sorted(sa.media_calls) == ["f1", "f2"]
+        assert user.media_calls == []
+        loader._refresh_rejected_token.assert_called_once_with("at")
+
+
+class TestAuthFailureOutcomes:
+    """The three terminal auth outcomes the report asks to be explicit."""
+
+    @pytest.mark.unit
+    def test_no_refresh_token_surfaces_connector_auth_error(self, loader, mock_service):
+        from docsgpt.connectors.service import ConnectionUnavailable
+        from docsgpt.parser.connectors.base import ConnectorAuthError
+
+        resp = MagicMock()
+        resp.status = 401
+        mock_service.files.return_value.get.return_value.execute.side_effect = HttpError(resp, b"unauth")
+        loader._refresh_rejected_token = MagicMock(
+            side_effect=ConnectionUnavailable(
+                "The sign-in expired and cannot be renewed. Reconnect to continue.",
+                connection_id="conn-1",
+            )
+        )
+
+        with pytest.raises(ConnectorAuthError, match="reconnect"):
+            loader._run_drive_call(
+                lambda: mock_service.files().get(fileId="f1").execute(), what="test call",
+            )
+
+    @pytest.mark.unit
+    def test_refresh_again_failing_surfaces_connector_auth_error(self, loader, mock_service):
+        from docsgpt.connectors.service import ConnectionUnavailable
+        from docsgpt.parser.connectors.base import ConnectorAuthError
+
+        resp = MagicMock()
+        resp.status = 401
+        mock_service.files.return_value.get.return_value.execute.side_effect = HttpError(resp, b"unauth")
+        loader._refresh_rejected_token = MagicMock(
+            side_effect=ConnectionUnavailable("The provider rejected the stored sign-in: RefreshError")
+        )
+
+        with pytest.raises(ConnectorAuthError):
+            loader._run_drive_call(
+                lambda: mock_service.files().get(fileId="f1").execute(), what="test call",
+            )
+
+    @pytest.mark.unit
+    def test_retry_still_401_surfaces_connector_auth_error_with_one_retry(self, loader, mock_service):
+        from docsgpt.parser.connectors.base import ConnectorAuthError
+
+        resp = MagicMock()
+        resp.status = 401
+        execute = mock_service.files.return_value.get.return_value.execute
+        execute.side_effect = HttpError(resp, b"still bad")
+        loader._refresh_rejected_token = MagicMock(
+            return_value={"access_token": "new-at", "refresh_token": "rt"}
+        )
+
+        with pytest.raises(ConnectorAuthError):
+            loader._run_drive_call(
+                lambda: execute(), what="test call",
+            )
+        assert execute.call_count == 2
+        loader._refresh_rejected_token.assert_called_once()
+
+    @pytest.mark.unit
+    def test_403_passes_through_untouched(self, loader, mock_service):
+        """Only 401 is a refreshable auth error; 403 reaches the caller as HttpError."""
+        error = _http_error(403, "insufficientPermissions")
+        mock_service.files.return_value.get.return_value.execute.side_effect = error
+        loader._refresh_rejected_token = MagicMock()
+
+        with pytest.raises(HttpError) as excinfo:
+            loader._run_drive_call(lambda: mock_service.files().get(fileId="f1").execute(), what="x")
+        assert excinfo.value.resp.status == 403
+        loader._refresh_rejected_token.assert_not_called()
+
+
+class TestNoCredentialLogging:
+    """Tokens and secrets must never reach the logs while refreshing or failing."""
+
+    SECRET_AT = "AT-SECRET-0123456789ABCDEF"
+    SECRET_RT = "RT-SECRET-ABCDEF0123456789"
+    SECRET_NEW_AT = "AT-NEW-SECRET-FEDCBA9876543210"
+
+    def _build_secret_loader(self, drive):
+        with patch("docsgpt.parser.connectors.google_drive.loader.GoogleDriveAuth") as MockAuth:
+            mock_auth = MagicMock()
+            token_info = {"access_token": self.SECRET_AT, "refresh_token": self.SECRET_RT}
+            mock_creds = MagicMock()
+            mock_creds.token = self.SECRET_AT
+            mock_creds.expired = False
+            mock_creds.refresh_token = self.SECRET_RT
+            mock_auth.create_credentials_from_token_info.return_value = mock_creds
+            mock_auth.build_drive_service.return_value = drive.service
+            MockAuth.return_value = mock_auth
+
+            from docsgpt.parser.connectors.google_drive.loader import GoogleDriveLoader
+            with patch_tokens(token_info):
+                loader = GoogleDriveLoader("session_tok")
+        return loader
+
+    @pytest.mark.unit
+    def test_recovery_and_refusal_logs_contain_no_credentials(self, caplog, tmp_path):
+        import logging
+
+        drive = _AuthFlakeDrive(
+            {
+                "f-rec": {"name": "r.txt", "mimeType": "text/plain"},
+                "f-locked": {"name": "l.pdf", "mimeType": "application/pdf"},
+            },
+            flake=("get", "f-rec"),
+            contents={"f-rec": b"ok"},
+            errors={"f-locked": _http_error(403, "forbidden")},
+        )
+        FakeDownloader.drive = drive
+        loader = self._build_secret_loader(drive)
+        loader._refresh_rejected_token = MagicMock(
+            return_value={"access_token": self.SECRET_NEW_AT, "refresh_token": self.SECRET_RT}
+        )
+
+        with patch("docsgpt.parser.connectors.google_drive.loader.MediaIoBaseDownload", FakeDownloader):
+            with caplog.at_level(logging.DEBUG):
+                result = loader.download_to_directory(
+                    str(tmp_path), {"file_ids": ["f-rec", "f-locked"]}
+                )
+
+        assert result["files_downloaded"] == 1
+        blob = caplog.text
+        for secret in (self.SECRET_AT, self.SECRET_RT, self.SECRET_NEW_AT):
+            assert secret not in blob, f"credential {secret!r} leaked into logs"
+
+    @pytest.mark.unit
+    def test_terminal_auth_error_message_and_logs_have_no_credentials(self, loader, mock_service, caplog):
+        import logging
+        from docsgpt.connectors.service import ConnectionUnavailable
+        from docsgpt.parser.connectors.base import ConnectorAuthError
+
+        secret = "RT-SUPER-SECRET-TOKEN-VALUE"
+        resp = MagicMock()
+        resp.status = 401
+        mock_service.files.return_value.get.return_value.execute.side_effect = HttpError(resp, b"unauth")
+        loader.credentials.token = self.SECRET_AT
+        loader._refresh_rejected_token = MagicMock(
+            side_effect=ConnectionUnavailable(f"refresh rejected using {secret}")
+        )
+
+        with caplog.at_level(logging.DEBUG):
+            with pytest.raises(ConnectorAuthError) as excinfo:
+                loader._load_file_by_id("f1")
+
+        assert secret not in str(excinfo.value)
+        assert secret not in caplog.text
+        assert "AT-SECRET" not in caplog.text

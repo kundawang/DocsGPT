@@ -9,14 +9,21 @@ import io
 import json
 import logging
 import os
-from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple, TypeVar
 
 from googleapiclient.http import MediaIoBaseDownload
 from googleapiclient.errors import HttpError
 
-from docsgpt.parser.connectors.base import BaseConnectorLoader, FileEntry, SelectionListing
+from docsgpt.parser.connectors.base import (
+    BaseConnectorLoader,
+    ConnectorAuthError,
+    FileEntry,
+    SelectionListing,
+)
 from docsgpt.parser.connectors.google_drive.auth import GoogleDriveAuth
 from docsgpt.parser.schema.base import Document
+
+_T = TypeVar('_T')
 
 _FOLDER_MIME = 'application/vnd.google-apps.folder'
 _SHORTCUT_MIME = 'application/vnd.google-apps.shortcut'
@@ -76,8 +83,9 @@ class GoogleDriveLoader(BaseConnectorLoader):
 
         _, token_info = self._load_token_info(session_token, connection_id)
         self._token_info = token_info
-        # Google refresh tokens do not rotate, so the credentials object may
-        # renew the access token in memory for the rest of this run.
+        # The credentials object signs every request the built Drive client
+        # sends. A 401 is renewed through the connection service and the new
+        # token is applied to this same object by ``_apply_refreshed_token``.
         self.credentials = self.auth.create_credentials_from_token_info(token_info)
         # The client that reads a picked folder's contents, chosen on first use.
         self._folder_reader = None
@@ -136,8 +144,12 @@ class GoogleDriveLoader(BaseConnectorLoader):
                 extra_info=doc_metadata
             )
 
+        except ConnectorAuthError:
+            # A dead sign-in fails every later file the same way; surface the
+            # explicit reconnect result rather than reporting one missing file.
+            raise
         except Exception as e:
-            logging.error(f"Error processing file: {e}")
+            logging.error(f"Error processing file: {type(e).__name__}: {e}")
             return None
 
     def load_data(self, inputs: Dict[str, Any]) -> List[Document]:
@@ -159,27 +171,23 @@ class GoogleDriveLoader(BaseConnectorLoader):
             self.next_page_token = None
 
             if file_ids:
-                # Specific files requested: load them
+                # Specific files requested: load them. The 401 -> refresh ->
+                # single retry lives inside ``_load_file_by_id`` (through
+                # ``_run_drive_call``), so a refreshed credential is always
+                # followed by the original request being retried.
                 for file_id in file_ids:
                     try:
                         doc = self._load_file_by_id(file_id, load_content=load_content)
-                        if doc:
-                            if not search_query or (
-                                search_query.lower() in doc.extra_info.get('file_name', '').lower()
-                            ):
-                                documents.append(doc)
-                        elif hasattr(self, '_credential_refreshed') and self._credential_refreshed:
-                            self._credential_refreshed = False
-                            logging.info(f"Retrying load of file {file_id} after credential refresh")
-                            doc = self._load_file_by_id(file_id, load_content=load_content)
-                            if doc and (
-                                not search_query or 
-                                search_query.lower() in doc.extra_info.get('file_name', '').lower()
-                            ):
-                                documents.append(doc)
+                    except ConnectorAuthError:
+                        raise
                     except Exception as e:
-                        logging.error(f"Error loading file {file_id}: {e}")
+                        logging.error(f"Error loading file {file_id}: {type(e).__name__}: {e}")
                         continue
+                    if doc:
+                        if not search_query or (
+                            search_query.lower() in doc.extra_info.get('file_name', '').lower()
+                        ):
+                            documents.append(doc)
             else:
                 # Browsing mode: list immediate children of provided folder or root
                 parent_id = folder_id if folder_id else 'root'
@@ -205,36 +213,165 @@ class GoogleDriveLoader(BaseConnectorLoader):
 
 
 
+    def _run_drive_call(self, operation: Callable[[], _T], *, what: str) -> _T:
+        """Run one Drive API operation with a single 401 refresh-and-retry.
+
+        ``operation`` performs exactly one attempt at the original request
+        (a metadata ``execute`` or a whole media download). An HTTP 401 is the
+        only status that means the access token itself is stale or rejected:
+        the connection's credentials are renewed through the connection
+        service (row-locked, persisted, and flagged for reconnect when the
+        grant is gone) and ``operation`` is replayed exactly once.
+
+        A 403 is an authorization refusal — the token is accepted but may not
+        do the action (missing permission, a file not shared, a scope gap) —
+        so it is raised unchanged for the caller to record as an explicit
+        per-file result; refreshing cannot change it and must not be attempted.
+
+        Args:
+            operation: Zero-arg callable performing one Drive request attempt.
+            what: Short, credential-free description for logs (e.g.
+                ``"metadata for f1"``).
+
+        Returns:
+            The operation's result.
+
+        Raises:
+            ConnectorAuthError: The sign-in could not be renewed, or the retried
+                request still answers 401. The connection is already flagged
+                ``reconnect_needed`` by the service where the grant is gone.
+            HttpError: Any non-401 provider error (including 403), untouched.
+        """
+        try:
+            return operation()
+        except HttpError as error:
+            if error.resp.status != 401:
+                raise
+            return self._retry_after_401(operation, what)
+
+    def _retry_after_401(self, operation: Callable[[], _T], what: str) -> _T:
+        """Refresh the connection sign-in once and replay ``operation`` once."""
+        rejected_token = getattr(self.credentials, 'token', None)
+        logging.warning(
+            "Google Drive answered 401 for %s; refreshing the connection sign-in", what,
+        )
+        self._renew_sign_in(rejected_token=rejected_token)
+        try:
+            return operation()
+        except HttpError as retry_error:
+            if retry_error.resp.status == 401:
+                logging.error(
+                    "Google Drive still answers 401 for %s after refreshing the sign-in", what,
+                )
+                raise ConnectorAuthError(
+                    "Google Drive rejected the refreshed access token; reconnect the Google account."
+                ) from retry_error
+            raise
+
+    def _renew_sign_in(self, *, rejected_token: Optional[str] = None) -> None:
+        """Renew this connection's Drive credentials through the connection service.
+
+        The service refreshes under a row lock and persists the renewed token,
+        so concurrent workers never spend a refresh token twice and a revoked
+        grant is flagged ``reconnect_needed``. Any failure is normalized to
+        :class:`ConnectorAuthError` with a fixed, credential-free message; the
+        original error stays chained for server-side debugging.
+
+        Args:
+            rejected_token: The access token the provider just rejected with
+                401, so the service can hand back a token another worker already
+                renewed instead of refreshing again.
+        """
+        try:
+            token_info = self._refresh_rejected_token(rejected_token)
+        except ConnectorAuthError:
+            raise
+        except Exception as exc:
+            raise ConnectorAuthError(
+                "Google Drive authentication could not be refreshed; reconnect the Google account."
+            ) from exc
+        self._apply_refreshed_token(token_info)
+
+    def _apply_refreshed_token(self, token_info: Dict[str, Any]) -> None:
+        """Apply a renewed token info to the credentials the Drive client wraps.
+
+        The built service's authorized HTTP layer reads the credentials' token
+        on every request, so mutating the same object makes the retried call
+        (and every later file) use the new token without rebuilding the client
+        or invalidating a cached folder reader.
+        """
+        access_token = (token_info or {}).get('access_token')
+        if not access_token:
+            raise ConnectorAuthError(
+                "Google Drive refresh returned no access token; reconnect the Google account."
+            )
+        self._token_info = token_info
+        self.credentials.token = access_token
+        refresh_token = token_info.get('refresh_token')
+        if refresh_token and hasattr(self.credentials, 'refresh_token'):
+            self.credentials.refresh_token = refresh_token
+
+    def _download_media(
+        self,
+        file_id: str,
+        mime_type: str,
+        target: Any,
+        service: Optional[Any] = None,
+    ) -> None:
+        """Build a Drive download/export request and stream it into ``target``.
+
+        HTTP errors from the chunk loop propagate to the caller's
+        :meth:`_run_drive_call` auth-retry wrapper.
+
+        Args:
+            file_id: The Drive file id.
+            mime_type: The file's MIME type; Google Workspace types are exported.
+            target: A binary file-like object to write the bytes to.
+            service: The Drive client to use (the user's sign-in by default;
+                the service-account reader for a picked folder).
+        """
+        client = service or self.service
+        if mime_type in self.EXPORT_FORMATS:
+            request = client.files().export_media(
+                fileId=file_id,
+                mimeType=self.EXPORT_FORMATS[mime_type]
+            )
+        else:
+            request = client.files().get_media(fileId=file_id, supportsAllDrives=True)
+
+        downloader = MediaIoBaseDownload(target, request)
+        done = False
+        while not done:
+            _, done = downloader.next_chunk(num_retries=_NUM_RETRIES)
+
     def _load_file_by_id(self, file_id: str, load_content: bool = True) -> Optional[Document]:
         self._ensure_service()
 
         try:
-            file_metadata = self.service.files().get(
-                fileId=file_id,
-                fields='id,name,mimeType,size,createdTime,modifiedTime,parents',
-                supportsAllDrives=True
-            ).execute(num_retries=_NUM_RETRIES)
+            file_metadata = self._run_drive_call(
+                lambda: self.service.files().get(
+                    fileId=file_id,
+                    fields='id,name,mimeType,size,createdTime,modifiedTime,parents',
+                    supportsAllDrives=True
+                ).execute(num_retries=_NUM_RETRIES),
+                what=f"metadata for file {file_id}",
+            )
 
             return self._process_file(file_metadata, load_content=load_content)
 
+        except ConnectorAuthError:
+            raise
         except HttpError as e:
-            logging.error(f"HTTP error loading file {file_id}: {e.resp.status} - {e.content}")
-
-            if e.resp.status in [401, 403]:
-                if hasattr(self.credentials, 'refresh_token') and self.credentials.refresh_token:
-                    try:
-                        from google.auth.transport.requests import Request
-                        self.credentials.refresh(Request())
-                        self._ensure_service()
-                        return None
-                    except Exception as refresh_error:
-                        raise ValueError(f"Authentication failed and could not be refreshed: {refresh_error}")
-                else:
-                    raise ValueError("Authentication failed and cannot be refreshed: missing refresh_token")
-
+            # A definite provider refusal for this file (403 permission, 404
+            # gone, or an exhausted 5xx after the client's own retries): log
+            # the status and reason codes only — never the error body or any
+            # credential — and let the caller record the file outcome.
+            logging.error(
+                f"HTTP error loading file {file_id}: {_safe_http_summary(e)}"
+            )
             return None
         except Exception as e:
-            logging.error(f"Error loading file {file_id}: {e}")
+            logging.error(f"Error loading file {file_id}: {type(e).__name__}: {e}")
             return None
 
 
@@ -261,16 +398,22 @@ class GoogleDriveLoader(BaseConnectorLoader):
                         break
                     page_size = min(100, remaining)
 
-                results = self.service.files().list(
-                    q=query,
-                    fields='nextPageToken,files(id,name,mimeType,size,createdTime,modifiedTime,parents)',
-                    pageToken=page_token,
-                    pageSize=page_size,
-                    orderBy='name',
-                    supportsAllDrives=True,
-                    includeItemsFromAllDrives=True,
-                    **drive_scope
-                ).execute(num_retries=_NUM_RETRIES)
+                def _list_page() -> Dict[str, Any]:
+                    return self.service.files().list(
+                        q=query,
+                        fields='nextPageToken,files(id,name,mimeType,size,createdTime,modifiedTime,parents)',
+                        pageToken=page_token,
+                        pageSize=page_size,
+                        orderBy='name',
+                        supportsAllDrives=True,
+                        includeItemsFromAllDrives=True,
+                        **drive_scope
+                    ).execute(num_retries=_NUM_RETRIES)
+
+                results = self._run_drive_call(
+                    _list_page,
+                    what=f"listing items under parent {parent_id}",
+                )
 
                 items = results.get('files', [])
                 for item in items:
@@ -303,8 +446,10 @@ class GoogleDriveLoader(BaseConnectorLoader):
 
             self.next_page_token = next_token_out
             return documents
+        except ConnectorAuthError:
+            raise
         except Exception as e:
-            logging.error(f"Error listing items under parent {parent_id}: {e}")
+            logging.error(f"Error listing items under parent {parent_id}: {type(e).__name__}: {e}")
             return documents
 
 
@@ -319,12 +464,17 @@ class GoogleDriveLoader(BaseConnectorLoader):
         if limit <= 0:
             return []
         try:
-            results = self.service.drives().list(
-                pageSize=min(100, limit),
-                fields='drives(id,name)',
-            ).execute(num_retries=_NUM_RETRIES)
+            results = self._run_drive_call(
+                lambda: self.service.drives().list(
+                    pageSize=min(100, limit),
+                    fields='drives(id,name)',
+                ).execute(num_retries=_NUM_RETRIES),
+                what="listing shared drives",
+            )
+        except ConnectorAuthError:
+            raise
         except Exception as e:
-            logging.warning(f"Could not list shared drives: {e}")
+            logging.warning(f"Could not list shared drives: {type(e).__name__}: {e}")
             return []
         return [
             Document(
@@ -351,104 +501,56 @@ class GoogleDriveLoader(BaseConnectorLoader):
         if folder_id == 'root':
             return {}
         try:
-            drive_id = self.service.files().get(
-                fileId=folder_id,
-                fields='driveId',
-                supportsAllDrives=True,
-            ).execute(num_retries=_NUM_RETRIES).get('driveId')
+            drive_id = self._run_drive_call(
+                lambda: self.service.files().get(
+                    fileId=folder_id,
+                    fields='driveId',
+                    supportsAllDrives=True,
+                ).execute(num_retries=_NUM_RETRIES).get('driveId'),
+                what=f"reading drive scope of folder {folder_id}",
+            )
+        except ConnectorAuthError:
+            raise
         except Exception as e:
-            logging.warning(f"Could not read folder {folder_id}: {e}")
+            logging.warning(f"Could not read folder {folder_id}: {type(e).__name__}: {e}")
             return {}
         return {'corpora': 'drive', 'driveId': drive_id} if drive_id else {}
 
     def _download_file_content(self, file_id: str, mime_type: str) -> Optional[str]:
-        if not self.credentials.token:
-            logging.warning("No access token in credentials, attempting to refresh")
-            if hasattr(self.credentials, 'refresh_token') and self.credentials.refresh_token:
-                try:
-                    from google.auth.transport.requests import Request
-                    self.credentials.refresh(Request())
-                    logging.info("Credentials refreshed successfully")
-                    self._ensure_service()
-                except Exception as e:
-                    logging.error(f"Failed to refresh credentials: {e}")
-                    raise ValueError("Authentication failed and cannot be refreshed: missing or invalid refresh_token")
-            else:
-                logging.error("No access token and no refresh_token available")
-                raise ValueError("Authentication failed and cannot be refreshed: missing refresh_token")
+        """Download one file's text content, refreshing once on a 401 and retrying.
 
-        if self.credentials.expired:
-            logging.warning("Credentials are expired, attempting to refresh")
-            if hasattr(self.credentials, 'refresh_token') and self.credentials.refresh_token:
-                try:
-                    from google.auth.transport.requests import Request
-                    self.credentials.refresh(Request())
-                    logging.info("Credentials refreshed successfully")
-                    self._ensure_service()
-                except Exception as e:
-                    logging.error(f"Failed to refresh expired credentials: {e}")
-                    raise ValueError("Authentication failed and cannot be refreshed: expired credentials")
-            else:
-                logging.error("Credentials expired and no refresh_token available")
-                raise ValueError("Authentication failed and cannot be refreshed: missing refresh_token")
+        Non-auth download failures (403 refusals, 5xx after the client's own
+        retries, decode errors) return ``None`` so :meth:`_process_file` reports
+        the file as unreadable; a terminal :class:`ConnectorAuthError` propagates
+        so the whole ingestion gets the explicit reconnect result.
+        """
+        self._ensure_service()
+        buffer = io.BytesIO()
+
+        def attempt() -> None:
+            # The auth retry replays the whole download into a fresh position;
+            # truncate so a partly written chunk from the failed attempt is gone.
+            buffer.seek(0)
+            buffer.truncate()
+            self._download_media(file_id, mime_type, buffer)
 
         try:
-            if mime_type in self.EXPORT_FORMATS:
-                export_mime_type = self.EXPORT_FORMATS[mime_type]
-                request = self.service.files().export_media(
-                    fileId=file_id,
-                    mimeType=export_mime_type
-                )
-            else:
-                request = self.service.files().get_media(fileId=file_id, supportsAllDrives=True)
-
-            file_io = io.BytesIO()
-            downloader = MediaIoBaseDownload(file_io, request)
-
-            done = False
-            while done is False:
-                try:
-                    _, done = downloader.next_chunk(num_retries=_NUM_RETRIES)
-                except HttpError as e:
-                    logging.error(f"HTTP error downloading file {file_id}: {e.resp.status} - {e.content}")
-                    return None
-                except Exception as e:
-                    logging.error(f"Error during download of file {file_id}: {e}")
-                    return None
-
-            content_bytes = file_io.getvalue()
-
-            try:
-                return content_bytes.decode('utf-8')
-            except UnicodeDecodeError:
-                logging.error(f"Could not decode file {file_id} as text")
-                return None
-
+            self._run_drive_call(attempt, what=f"download content of file {file_id}")
+        except ConnectorAuthError:
+            raise
         except HttpError as e:
-            logging.error(f"HTTP error downloading file {file_id}: {e.resp.status} - {e.content}")
-
-            if e.resp.status in [401, 403]:
-                logging.error(f"Authentication error downloading file {file_id}")
-
-                if hasattr(self.credentials, 'refresh_token') and self.credentials.refresh_token:
-                    logging.info(f"Attempting to refresh credentials for file {file_id}")
-                    try:
-                        from google.auth.transport.requests import Request
-                        self.credentials.refresh(Request())
-                        logging.info("Credentials refreshed successfully")
-                        self._credential_refreshed = True
-                        self._ensure_service()
-                        return None
-                    except Exception as refresh_error:
-                        logging.error(f"Error refreshing credentials: {refresh_error}")
-                        raise ValueError(f"Authentication failed and could not be refreshed: {refresh_error}")
-                else:
-                    logging.error("Cannot refresh credentials: missing refresh_token")
-                    raise ValueError("Authentication failed and cannot be refreshed: missing refresh_token")
-
+            logging.error(f"HTTP error downloading file {file_id}: {_safe_http_summary(e)}")
             return None
         except Exception as e:
-            logging.error(f"Error downloading file {file_id}: {e}")
+            logging.error(f"Error during download of file {file_id}: {type(e).__name__}: {e}")
+            return None
+
+        content_bytes = buffer.getvalue()
+
+        try:
+            return content_bytes.decode('utf-8')
+        except UnicodeDecodeError:
+            logging.error(f"Could not decode file {file_id} as text")
             return None
 
     def _ensure_service(self):
@@ -485,26 +587,40 @@ class GoogleDriveLoader(BaseConnectorLoader):
     def _get_item(self, item_id: str, service=None) -> Dict[str, Any]:
         """Fetch one item's metadata, retrying rate limits and server errors.
 
+        The user's own sign-in goes through :meth:`_run_drive_call`, so a 401
+        refreshes once and retries. A service-account client manages its own
+        short-lived tokens and is called directly.
+
         Args:
             item_id: The file or folder.
             service: The client to ask; the user's own sign-in by default.
         """
-        return (service or self.service).files().get(
-            fileId=item_id,
-            fields=_ITEM_FIELDS,
-            supportsAllDrives=True,
-        ).execute(num_retries=_NUM_RETRIES)
+        client = service or self.service
+
+        def fetch() -> Dict[str, Any]:
+            return client.files().get(
+                fileId=item_id,
+                fields=_ITEM_FIELDS,
+                supportsAllDrives=True,
+            ).execute(num_retries=_NUM_RETRIES)
+
+        if client is self.service:
+            return self._run_drive_call(fetch, what=f"metadata for item {item_id}")
+        return fetch()
 
     def _list_children(self, folder: Dict[str, Any], service=None) -> Iterator[Dict[str, Any]]:
         """Yield every untrashed child of ``folder``, page by page.
 
         Items in a shared drive are listed within that drive (``corpora=drive``);
         the default corpus only holds files the user owns or was shared directly.
+        The user's own sign-in gets the unified 401 refresh-and-retry; the
+        service-account reader does not.
 
         Args:
             folder: The folder's metadata.
             service: The client to list with; the user's own sign-in by default.
         """
+        client = service or self.service
         params: Dict[str, Any] = {
             'q': f"'{folder['id']}' in parents and trashed=false",
             'fields': f'nextPageToken,files({_ITEM_FIELDS})',
@@ -517,9 +633,17 @@ class GoogleDriveLoader(BaseConnectorLoader):
             params['driveId'] = folder['driveId']
         page_token = None
         while True:
-            results = (service or self.service).files().list(
-                pageToken=page_token, **params
-            ).execute(num_retries=_NUM_RETRIES)
+            def fetch_page() -> Dict[str, Any]:
+                return client.files().list(pageToken=page_token, **params).execute(
+                    num_retries=_NUM_RETRIES
+                )
+
+            if client is self.service:
+                results = self._run_drive_call(
+                    fetch_page, what=f"listing children of folder {folder.get('id')}",
+                )
+            else:
+                results = fetch_page()
             yield from results.get('files', [])
             page_token = results.get('nextPageToken')
             if not page_token:
@@ -582,6 +706,8 @@ class GoogleDriveLoader(BaseConnectorLoader):
         def visit(item: Dict[str, Any], parent: Tuple[str, ...], top_level: bool, reader):
             try:
                 resolved = self._resolve_shortcut(item)
+            except ConnectorAuthError:
+                raise
             except Exception as e:
                 stats.record_failure(item.get('name') or item.get('id'), e)
                 return
@@ -601,6 +727,8 @@ class GoogleDriveLoader(BaseConnectorLoader):
                 folder_parts = parent + (_unique_name(taken, parent, _safe_name(resolved.get('name')), is_dir=True),)
                 try:
                     children = list(self._list_children(resolved, reader))
+                except ConnectorAuthError:
+                    raise
                 except Exception as e:
                     stats.record_failure(resolved.get('name') or item_id, e)
                     return
@@ -629,6 +757,8 @@ class GoogleDriveLoader(BaseConnectorLoader):
             for item_id in ids:
                 try:
                     item = self._get_item(item_id)
+                except ConnectorAuthError:
+                    raise
                 except Exception as e:
                     stats.record_failure(item_id, e)
                     continue
@@ -655,6 +785,8 @@ class GoogleDriveLoader(BaseConnectorLoader):
             return reader
         try:
             self._get_item(folder['id'], reader)
+        except ConnectorAuthError:
+            raise
         except Exception as e:
             if not _is_permanent_error(e):
                 stats.record_failure(name, e)
@@ -682,31 +814,30 @@ class GoogleDriveLoader(BaseConnectorLoader):
     def _download_file(self, file_metadata: Dict[str, Any], path: str, service=None) -> None:
         """Download (or export, for Google Docs, Sheets and Slides) one file to ``path``.
 
-        A partly written file is removed when the download fails.
+        The user's own sign-in gets the unified 401 refresh-and-single-retry; a
+        service-account client is called directly. A partly written file is
+        removed when the download ultimately fails (a retry truncates and
+        rewrites it instead).
 
         Args:
             file_metadata: The file's metadata.
             path: Where to write it.
             service: The client to download with; the user's own sign-in by default.
         """
-        service = service or self.service
+        client = service or self.service
         file_id = file_metadata['id']
         mime_type = file_metadata['mimeType']
-        if mime_type in self.EXPORT_FORMATS:
-            request = service.files().export_media(
-                fileId=file_id,
-                mimeType=self.EXPORT_FORMATS[mime_type]
-            )
-        else:
-            request = service.files().get_media(fileId=file_id, supportsAllDrives=True)
-
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        try:
+
+        def attempt() -> None:
             with open(path, 'wb') as f:
-                downloader = MediaIoBaseDownload(f, request)
-                done = False
-                while not done:
-                    _, done = downloader.next_chunk(num_retries=_NUM_RETRIES)
+                self._download_media(file_id, mime_type, f, service=client)
+
+        try:
+            if client is self.service:
+                self._run_drive_call(attempt, what=f"download file {file_id}")
+            else:
+                attempt()
         except BaseException:
             with contextlib.suppress(OSError):
                 os.remove(path)
@@ -782,8 +913,10 @@ class GoogleDriveLoader(BaseConnectorLoader):
             meta, parts, reader = listed[file_id]
             try:
                 self._download_file(meta, _safe_join(local_dir, parts), reader)
+            except ConnectorAuthError:
+                raise
             except Exception as e:
-                logging.warning(f"Could not download Google Drive file {meta.get('name')!r}: {e}")
+                logging.warning(f"Could not download Google Drive file {meta.get('name')!r}: {type(e).__name__}: {e}")
                 failures[file_id] = {"kind": _failure_kind(e), "error": str(e)[:300]}
                 continue
             downloaded += 1
@@ -851,6 +984,10 @@ class GoogleDriveLoader(BaseConnectorLoader):
                     file_ids[rel_path] = file_metadata.get('id')
                     if file_metadata.get('webViewLink'):
                         file_urls[rel_path] = file_metadata['webViewLink']
+                except ConnectorAuthError:
+                    # The sign-in is dead for every remaining file; abort with
+                    # the explicit reconnect result instead of recording each.
+                    raise
                 except Exception as e:
                     stats.record_failure(file_metadata.get('name'), e)
                     failures[str(file_metadata.get('id'))] = {"kind": _failure_kind(e), "error": str(e)[:300]}
@@ -876,6 +1013,9 @@ class GoogleDriveLoader(BaseConnectorLoader):
                 "failures": failures,
             }
 
+        except ConnectorAuthError:
+            # Let the worker turn this into the reconnect event and stop retries.
+            raise
         except Exception as e:
             return {
                 "files_downloaded": files_downloaded,
@@ -949,6 +1089,17 @@ def _error_reasons(error: Exception) -> Set[str]:
     if not isinstance(error, HttpError) or not isinstance(details, list):
         return set()
     return {d.get('reason') for d in details if isinstance(d, dict) and d.get('reason')}
+
+
+def _safe_http_summary(error: HttpError) -> str:
+    """A credential-free description of a Drive HTTP error for logs: status and reason codes.
+
+    The raw response body and any exception text are deliberately not logged:
+    the auth refresh path carries tokens and the body is not needed to act on
+    the failure (the status and Google's ``reason`` codes classify it).
+    """
+    reasons = sorted(_error_reasons(error))
+    return f"HTTP {error.resp.status}" + (f" reasons={','.join(reasons)}" if reasons else "")
 
 
 def _safe_name(name: Optional[str]) -> str:
