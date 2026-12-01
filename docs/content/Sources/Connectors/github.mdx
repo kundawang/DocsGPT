@@ -36,6 +36,8 @@ Restart the API and the worker. The app's permissions and installation options a
 
 GitHub allows about 5,000 API requests an hour per GitHub account, and that limit covers every token the account owns. DocsGPT downloads a repository as one archive, so a sync costs a few requests whatever the repository's size. It falls back to one request per file only when the archive is unavailable or larger than `GITHUB_INGEST_MAX_ARCHIVE_BYTES` (512 MiB by default). Repositories added from one connection download one after another.
 
+Each sync reads one commit. DocsGPT resolves the default branch to a commit SHA before downloading and asks for the archive, the file listing and every file by that SHA, so a push that lands mid-sync cannot mix two commits into one source. Citations link to the same commit.
+
 If GitHub rate-limits the account anyway, the sync fails instead of skipping files. Its error, and the connect screen, show the time the limit resets. Try again after that time.
 
 ## Public repositories

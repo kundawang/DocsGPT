@@ -7,6 +7,7 @@ import tarfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple, Union
+from urllib.parse import quote
 
 import requests
 import urllib3
@@ -404,6 +405,50 @@ class GitHubLoader(BaseRemote):
             )
         return "main"
 
+    def resolve_commit_sha(self, repo_name: str, branch: str) -> str:
+        """Resolve ``branch`` to one full commit SHA, so the load reads one snapshot.
+
+        GitHub resolves a branch name at the moment each request arrives: a
+        push between the tree listing and the per-file reads mixes two
+        commits in one index. Every later request names the returned SHA
+        instead of the moving branch.
+
+        Args:
+            repo_name: ``owner/name``.
+            branch: The branch (or tag) to pin.
+
+        Returns:
+            The commit SHA the branch points at now, or ``branch`` itself
+            when it can't be resolved — passing the name on keeps the old
+            behaviour instead of failing the ingest.
+
+        Raises:
+            GitHubRateLimited: GitHub rate-limited the account.
+            GitHubTokenRejected: GitHub refused the connection's token.
+        """
+        # A branch such as ``release/2.x`` stays one ref path (``/`` is not
+        # encoded); characters a branch name cannot contain are still escaped
+        # so they cannot break the URL.
+        url = f"https://api.github.com/repos/{repo_name}/git/ref/heads/{quote(branch, safe='/')}"
+        try:
+            response = self._make_request(url)
+            payload = response.json()
+            sha = payload.get("object", {}).get("sha") if isinstance(payload, dict) else None
+            if sha:
+                return str(sha)
+            logger.warning(
+                "GitHub did not return a commit for %s@%s; reading the branch by name",
+                repo_name, branch,
+            )
+        except (GitHubRateLimited, GitHubTokenRejected):
+            raise
+        except Exception as e:  # noqa: BLE001 - an unresolvable ref reads as before
+            logger.warning(
+                "Could not resolve %s@%s to a commit (%s); reading the branch by name",
+                repo_name, branch, e,
+            )
+        return branch
+
     def fetch_repo_tree(
         self, repo_name: str, branch: str
     ) -> Tuple[List[Tuple[str, int]], bool]:
@@ -415,7 +460,8 @@ class GitHubLoader(BaseRemote):
 
         Args:
             repo_name: ``owner/name``.
-            branch: Branch or ref to enumerate.
+            branch: Commit SHA (or ref) to enumerate. A SHA pins one snapshot
+                so the file reads that follow cannot see a newer commit.
 
         Returns:
             ``(entries, truncated)`` where ``entries`` is a list of
@@ -463,10 +509,21 @@ class GitHubLoader(BaseRemote):
             )
         return selected
 
-    def fetch_file_content(self, repo_url: str, file_path: str) -> Optional[str]:
-        """Fetch file content. Returns None if file should be skipped (binary files or empty files)."""
+    def fetch_file_content(
+        self, repo_url: str, file_path: str, ref: Optional[str] = None
+    ) -> Optional[str]:
+        """Fetch file content. Returns None if file should be skipped (binary files or empty files).
+
+        Args:
+            repo_url: ``owner/name``.
+            file_path: Repo-relative path.
+            ref: Commit SHA (or ref) to read, sent as the ``ref`` query
+                parameter. A SHA pins the snapshot the tree was listed from;
+                ``None`` reads the default branch, as before.
+        """
         url = f"https://api.github.com/repos/{repo_url}/contents/{file_path}"
-        response = self._make_request(url)
+        params = {"ref": ref} if ref else None
+        response = self._make_request(url, params=params)
 
         content = response.json()
 
@@ -491,8 +548,16 @@ class GitHubLoader(BaseRemote):
                 return None
             return file_content
 
-    def _make_request(self, url: str, max_retries: int = 3) -> requests.Response:
+    def _make_request(
+        self, url: str, max_retries: int = 3, params: Optional[Dict[str, str]] = None
+    ) -> requests.Response:
         """GET ``url``, waiting out a short rate limit.
+
+        Args:
+            url: The request URL.
+            max_retries: How many times to retry a short limit.
+            params: Query parameters, e.g. the ``ref`` that pins a file read
+                to one commit.
 
         Raises:
             GitHubRateLimited: A rate limit that lasts longer than
@@ -500,8 +565,11 @@ class GitHubLoader(BaseRemote):
                 the retries.
             GitHubTokenRejected: GitHub refused the connection's token.
         """
+        request_kwargs: Dict[str, Any] = {"headers": self.headers, "timeout": 100}
+        if params:
+            request_kwargs["params"] = params
         for attempt in range(max_retries):
-            response = requests.get(url, headers=self.headers, timeout=100)
+            response = requests.get(url, **request_kwargs)
 
             if response.status_code == 200:
                 return response
@@ -525,7 +593,10 @@ class GitHubLoader(BaseRemote):
                     "retrying %s unauthenticated", url,
                 )
                 anon = {"Accept": "application/vnd.github.v3+json"}
-                anon_response = requests.get(url, headers=anon, timeout=100)
+                anon_kwargs: Dict[str, Any] = {"headers": anon, "timeout": 100}
+                if params:
+                    anon_kwargs["params"] = params
+                anon_response = requests.get(url, **anon_kwargs)
                 if anon_response.status_code == 200:
                     return anon_response
                 anon_response.raise_for_status()
@@ -565,19 +636,23 @@ class GitHubLoader(BaseRemote):
             text += " This may require authentication - set GITHUB_ACCESS_TOKEN environment variable."
         return text
 
-    def fetch_repo_files(self, repo_url: str, path: str = "") -> List[str]:
+    def fetch_repo_files(self, repo_url: str, path: str = "", ref: Optional[str] = None) -> List[str]:
         """Walk ``/contents/`` recursively and return the file paths.
 
         Args:
             repo_url: ``owner/name``.
             path: Directory to start from; the repo root by default.
+            ref: Commit SHA (or ref) to list, sent as the ``ref`` query
+                parameter so the walk reads one snapshot.
 
         Returns:
             Repo-relative file paths, skipped directories excluded.
         """
-        return [file_path for file_path, _ in self.fetch_repo_entries(repo_url, path)]
+        return [file_path for file_path, _ in self.fetch_repo_entries(repo_url, path, ref=ref)]
 
-    def fetch_repo_entries(self, repo_url: str, path: str = "") -> List[Tuple[str, int]]:
+    def fetch_repo_entries(
+        self, repo_url: str, path: str = "", ref: Optional[str] = None
+    ) -> List[Tuple[str, int]]:
         """Walk ``/contents/`` recursively (fallback for truncated trees).
 
         Directories that :meth:`should_skip_path` rejects are never
@@ -587,6 +662,8 @@ class GitHubLoader(BaseRemote):
         Args:
             repo_url: ``owner/name``.
             path: Directory to start from; the repo root by default.
+            ref: Commit SHA (or ref) to list, sent as the ``ref`` query
+                parameter at every level so the walk reads one snapshot.
 
         Returns:
             ``(path, size_bytes)`` pairs, in the same shape as
@@ -594,7 +671,7 @@ class GitHubLoader(BaseRemote):
             size cap.
         """
         url = f"https://api.github.com/repos/{repo_url}/contents/{path}"
-        response = self._make_request(url)
+        response = self._make_request(url, params={"ref": ref} if ref else None)
 
         contents = response.json()
 
@@ -615,11 +692,15 @@ class GitHubLoader(BaseRemote):
                 # directory itself rather than its parents.
                 if self.should_skip_path(f"{item['path']}/_"):
                     continue
-                entries.extend(self.fetch_repo_entries(repo_url, item["path"]))
+                entries.extend(self.fetch_repo_entries(repo_url, item["path"], ref=ref))
         return entries
 
     def _list_candidate_files(self, repo_name: str, branch: str) -> List[str]:
-        """Enumerate ingestable paths, preferring the single tree request."""
+        """Enumerate ingestable paths, preferring the single tree request.
+
+        ``branch`` is the pinned commit SHA from :meth:`load_data`, so the
+        walk fallback lists the same snapshot as the tree.
+        """
         try:
             entries, truncated = self.fetch_repo_tree(repo_name, branch)
             if not truncated:
@@ -635,7 +716,7 @@ class GitHubLoader(BaseRemote):
                 "Tree listing failed for %s (%s); falling back to the "
                 "directory walk", repo_name, e,
             )
-        return self.select_files(self.fetch_repo_entries(repo_name))
+        return self.select_files(self.fetch_repo_entries(repo_name, ref=branch))
 
     def load_data(self, inputs: Union[str, Dict[str, Any]]) -> List[Document]:
         """Load every ingestable text file of a repository as a Document.
@@ -662,15 +743,20 @@ class GitHubLoader(BaseRemote):
             )
         self.ensure_instance_token_allowed(repo_name)
         branch = self.get_default_branch(repo_name)
-        documents = self._read_archive(repo_name, branch)
+        # Pin the branch to one commit before reading anything: GitHub
+        # resolves a branch name per request, so a push landing mid-load
+        # would otherwise mix two commits (and cite a branch the text no
+        # longer matches). Every later request names this SHA instead.
+        commit = self.resolve_commit_sha(repo_name, branch)
+        documents = self._read_archive(repo_name, commit)
         if documents is not None:
-            logger.info("Read %d file(s) from the %s@%s archive", len(documents), repo_name, branch)
+            logger.info("Read %d file(s) from the %s@%s archive", len(documents), repo_name, commit)
             return documents
 
-        files = self._list_candidate_files(repo_name, branch)
+        files = self._list_candidate_files(repo_name, commit)
         check_file_count(len(files))
         logger.info(
-            "Fetching %d file(s) from %s@%s", len(files), repo_name, branch
+            "Fetching %d file(s) from %s@%s", len(files), repo_name, commit
         )
 
         # Fetch in parallel: this phase is pure network latency, and it was
@@ -684,7 +770,7 @@ class GitHubLoader(BaseRemote):
             if stopped:
                 return file_path, None
             try:
-                return file_path, self.fetch_file_content(repo_name, file_path)
+                return file_path, self.fetch_file_content(repo_name, file_path, ref=commit)
             except (GitHubRateLimited, GitHubTokenRejected) as e:
                 stopped.append(e)
                 return file_path, None
@@ -706,21 +792,22 @@ class GitHubLoader(BaseRemote):
             # Skip binary files (content is None)
             if not content:
                 continue
-            documents.append(self._document(repo_name, branch, file_path, content))
+            documents.append(self._document(repo_name, commit, file_path, content))
         return documents
 
     @staticmethod
-    def _document(repo_name: str, branch: str, file_path: str, text: str) -> Document:
+    def _document(repo_name: str, ref: str, file_path: str, text: str) -> Document:
+        """A Document whose citation names ``ref`` (the pinned commit SHA)."""
         return Document(
             text=text,
             doc_id=file_path,
             extra_info={
                 "title": file_path,
-                "source": f"https://github.com/{repo_name}/blob/{branch}/{file_path}",
+                "source": f"https://github.com/{repo_name}/blob/{ref}/{file_path}",
             },
         )
 
-    def _read_archive(self, repo_name: str, branch: str) -> Optional[List[Document]]:
+    def _read_archive(self, repo_name: str, ref: str) -> Optional[List[Document]]:
         """Read the repository's text files from its tarball, in one API request.
 
         The per-file path costs one request per file, and a few thousand
@@ -730,7 +817,7 @@ class GitHubLoader(BaseRemote):
 
         Args:
             repo_name: ``owner/name``.
-            branch: The ref to read.
+            ref: The commit SHA (or ref) to read; the pinned snapshot.
 
         Returns:
             The documents in path order, or None when the tarball can't be
@@ -744,7 +831,7 @@ class GitHubLoader(BaseRemote):
         max_archive = self._max_archive_bytes()
         if not max_archive:
             return None
-        url = f"https://api.github.com/repos/{repo_name}/tarball/{branch}"
+        url = f"https://api.github.com/repos/{repo_name}/tarball/{ref}"
         try:
             response = self._get_waiting_out_short_limit(url, timeout=100, stream=True)
         except requests.RequestException as e:
@@ -768,7 +855,7 @@ class GitHubLoader(BaseRemote):
                 return None
         finally:
             response.close()
-        return [self._document(repo_name, branch, path, texts[path]) for path in sorted(texts)]
+        return [self._document(repo_name, ref, path, texts[path]) for path in sorted(texts)]
 
     def _archive_texts(self, raw: Any, max_archive: int) -> Dict[str, str]:
         """``{path: text}`` of the ingestable files in a gzipped tarball stream.

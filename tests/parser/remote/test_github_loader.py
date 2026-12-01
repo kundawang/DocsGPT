@@ -25,6 +25,13 @@ def _per_file_fetches(monkeypatch):
     monkeypatch.setattr(GitHubLoader, "_read_archive", lambda self, repo, branch: None)
 
 
+@pytest.fixture(autouse=True)
+def _pin_to_the_branch(monkeypatch):
+    """These tests name a branch and expect that name in requests and citations.
+    Pinning the branch to a commit SHA is covered in ``test_github_snapshot.py``."""
+    monkeypatch.setattr(GitHubLoader, "resolve_commit_sha", lambda self, repo, branch: branch)
+
+
 def make_response(json_data=None, status_code=200, raise_error=None):
     resp = MagicMock()
     resp.status_code = status_code
@@ -116,7 +123,7 @@ class TestGitHubLoaderLoadData:
             lambda repo, branch: ([("README.md", 10), ("src/main.py", 10)], False),
         )
 
-        def fake_fetch_content(repo, file_path):
+        def fake_fetch_content(repo, file_path, ref=None):
             return f"content for {file_path}"
 
         monkeypatch.setattr(loader, "fetch_file_content", fake_fetch_content)
@@ -284,7 +291,7 @@ class TestGitHubLoaderLoadDataSkipsNone:
             lambda repo, branch: ([("a.py", 10), ("b.png", 10)], False),
         )
 
-        def fake_content(repo, fp):
+        def fake_content(repo, fp, ref=None):
             return "code" if fp == "a.py" else None
 
         monkeypatch.setattr(loader, "fetch_file_content", fake_content)
@@ -448,7 +455,7 @@ class TestGitHubLoaderTree:
         loader = GitHubLoader()
         mock_get.return_value = make_response({"tree": [], "truncated": True})
         monkeypatch.setattr(
-            loader, "fetch_repo_entries", lambda repo, path="": [("README.md", 10)]
+            loader, "fetch_repo_entries", lambda repo, path="", ref=None: [("README.md", 10)]
         )
         assert loader._list_candidate_files("owner/repo", "main") == ["README.md"]
 
@@ -473,7 +480,7 @@ class TestGitHubLoaderTruncatedTreeWalk:
     }
 
     def _fake_get(self, requested):
-        def side_effect(url, headers=None, timeout=None):
+        def side_effect(url, headers=None, timeout=None, params=None):
             path = url.split("/contents/", 1)[1]
             requested.append(path)
             if path not in self.LISTINGS:
@@ -519,10 +526,10 @@ class TestGitHubLoaderTruncatedTreeWalk:
         )
         listing = self._fake_get([])
 
-        def side_effect(url, headers=None, timeout=None):
+        def side_effect(url, headers=None, timeout=None, params=None):
             if "/git/trees/" in url:
                 return make_response({"tree": [], "truncated": True})
-            return listing(url, headers=headers, timeout=timeout)
+            return listing(url, headers=headers, timeout=timeout, params=params)
 
         mock_get.side_effect = side_effect
 
@@ -550,7 +557,7 @@ class TestGitHubLoaderDefaultBranch:
         monkeypatch.setattr(
             loader, "fetch_repo_tree", lambda repo, branch: ([("a.py", 5)], False)
         )
-        monkeypatch.setattr(loader, "fetch_file_content", lambda r, p: "code")
+        monkeypatch.setattr(loader, "fetch_file_content", lambda r, p, ref=None: "code")
 
         docs = loader.load_data("https://github.com/owner/repo")
         assert docs[0].extra_info["source"] == (
@@ -568,7 +575,7 @@ class TestGitHubLoaderParallelFetch:
             lambda repo, branch: ([(p, 5) for p in paths], False),
         )
         monkeypatch.setattr(
-            loader, "fetch_file_content", lambda r, p: f"body {p}"
+            loader, "fetch_file_content", lambda r, p, ref=None: f"body {p}"
         )
 
         docs = loader.load_data("https://github.com/owner/repo")
@@ -582,7 +589,7 @@ class TestGitHubLoaderParallelFetch:
             lambda repo, branch: ([("good.py", 5), ("bad.py", 5)], False),
         )
 
-        def flaky(repo, path):
+        def flaky(repo, path, ref=None):
             if path == "bad.py":
                 raise requests.HTTPError("500")
             return "code"
@@ -614,7 +621,7 @@ class TestGitHubLoaderStaleTokenFallback:
 def _stub_repo(loader, monkeypatch):
     monkeypatch.setattr(loader, "get_default_branch", lambda repo: "main")
     monkeypatch.setattr(loader, "fetch_repo_tree", lambda repo, branch: ([("README.md", 5)], False))
-    monkeypatch.setattr(loader, "fetch_file_content", lambda repo, path: "readme")
+    monkeypatch.setattr(loader, "fetch_file_content", lambda repo, path, ref=None: "readme")
 
 
 class TestGitHubLoaderConnectionToken:
@@ -764,7 +771,7 @@ class TestGitHubLoaderRateLimit:
         monkeypatch.setattr(loader, "fetch_repo_tree", lambda repo, branch: ([(p, 5) for p in paths], False))
         fetched = []
 
-        def fetch(repo, path):
+        def fetch(repo, path, ref=None):
             fetched.append(path)
             if path == "f2.py":
                 raise GitHubRateLimited(datetime.datetime(2099, 1, 1, 12, 55, tzinfo=datetime.timezone.utc))

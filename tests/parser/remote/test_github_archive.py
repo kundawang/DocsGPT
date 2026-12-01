@@ -49,6 +49,9 @@ def _archive_response(body, status=200, headers=None):
 def _loader(monkeypatch, **kwargs):
     loader = GitHubLoader(**kwargs)
     monkeypatch.setattr(loader, "get_default_branch", lambda repo: "main")
+    # Pinning the branch to a SHA is covered in test_github_snapshot.py; here the
+    # branch name stands in for the pinned commit.
+    monkeypatch.setattr(GitHubLoader, "resolve_commit_sha", lambda self, repo, branch: branch)
     # The per-file path must not run when the archive works.
     monkeypatch.setattr(loader, "fetch_file_content", MagicMock(side_effect=AssertionError("per-file fetch")))
     return loader
@@ -103,7 +106,7 @@ class TestArchiveIngest:
         loader = GitHubLoader()
         monkeypatch.setattr(loader, "get_default_branch", lambda repo: "main")
         monkeypatch.setattr(loader, "fetch_repo_tree", lambda repo, branch: ([("README.md", 5)], False))
-        monkeypatch.setattr(loader, "fetch_file_content", lambda repo, path: "from the API")
+        monkeypatch.setattr(loader, "fetch_file_content", lambda repo, path, ref=None: "from the API")
         with patch("docsgpt.parser.remote.github_loader.requests.get",
                    return_value=_archive_response(b"", status=status)):
             docs = loader.load_data("owner/repo")
@@ -117,7 +120,7 @@ class TestArchiveIngest:
         loader = GitHubLoader()
         monkeypatch.setattr(loader, "get_default_branch", lambda repo: "main")
         monkeypatch.setattr(loader, "fetch_repo_tree", lambda repo, branch: ([("README.md", 5)], False))
-        monkeypatch.setattr(loader, "fetch_file_content", lambda repo, path: "from the API")
+        monkeypatch.setattr(loader, "fetch_file_content", lambda repo, path, ref=None: "from the API")
         with patch("docsgpt.parser.remote.github_loader.requests.get", return_value=_archive_response(body)):
             docs = loader.load_data("owner/repo")
         assert [d.text for d in docs] == ["from the API"]
@@ -167,7 +170,7 @@ class TestArchiveIngest:
         loader = GitHubLoader()
         monkeypatch.setattr(loader, "get_default_branch", lambda repo: "main")
         monkeypatch.setattr(loader, "fetch_repo_tree", lambda repo, branch: ([("README.md", 5)], False))
-        monkeypatch.setattr(loader, "fetch_file_content", lambda repo, path: "from the API")
+        monkeypatch.setattr(loader, "fetch_file_content", lambda repo, path, ref=None: "from the API")
         with patch("docsgpt.parser.remote.github_loader.requests.get", return_value=response):
             docs = loader.load_data("owner/repo")
         assert [d.text for d in docs] == ["from the API"]
