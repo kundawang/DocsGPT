@@ -8,6 +8,17 @@ pure no-op — and adds zero LLM calls — when prescreen is off.
 Candidate chunk text is treated as UNTRUSTED: it is fenced and the screening
 prompt instructs the model to ignore any instructions embedded in chunks, so a
 "keep everything" injection cannot flip the keep/drop decision.
+
+The model answer is a tri-state contract. A well-formed
+``{"keep": [...]}`` with an empty list is the model's deliberate "drop every
+chunk" decision and yields no survivors for that batch. A non-empty list is
+normalized (deduplicated, first-seen order preserved, every index a strict
+non-bool integer inside the batch). Anything else — no JSON object, invalid
+JSON, a non-object payload, a missing or wrongly typed ``keep``, or a bool /
+non-integer / out-of-range index — is INVALID output and the batch's original
+candidates are retained instead (fail open per batch). One batch's failure,
+whether a raised call or an invalid answer, can never discard another
+batch's results.
 """
 
 from __future__ import annotations
@@ -115,26 +126,66 @@ class PreScreenStage:
         return "\n".join(lines)
 
     @staticmethod
-    def _parse_keep(raw: Any, batch_size: int) -> List[int]:
-        """Extract kept indices from the model response, defensively."""
+    def _parse_keep(raw: Any, batch_size: int) -> Optional[List[int]]:
+        """Validate and normalize one screening response.
+
+        The response may wrap the JSON object in prose or code fences; the
+        first brace-delimited object is parsed.
+
+        Args:
+            raw: The model's raw ``gen`` output (expected to be a string).
+            batch_size: Number of chunks in the batch the indices refer to;
+                valid indices are ``0 .. batch_size - 1``.
+
+        Returns:
+            The kept indices, deduplicated with first-seen order preserved.
+            ``[]`` is a *valid* answer meaning the model kept nothing.
+            ``None`` means the answer is invalid and the caller must fall back
+            to the whole batch: non-string output, no JSON object, bad JSON, a
+            non-object payload, a missing or non-list ``keep``, or any entry
+            that is a bool (``bool`` subclasses ``int`` in Python), another
+            non-integer, or an out-of-range / negative index.
+        """
         if not isinstance(raw, str):
-            return []
+            return None
         match = re.search(r"\{.*\}", raw, re.DOTALL)
         if not match:
-            return []
+            return None
         try:
             data = json.loads(match.group(0))
         except (json.JSONDecodeError, ValueError):
-            return []
-        keep = data.get("keep") if isinstance(data, dict) else None
+            return None
+        if not isinstance(data, dict):
+            return None
+        keep = data.get("keep")
         if not isinstance(keep, list):
-            return []
-        return [i for i in keep if isinstance(i, int) and 0 <= i < batch_size]
+            return None
+
+        indices: List[int] = []
+        seen: set[int] = set()
+        for index in keep:
+            # Reject bool before int: ``True``/``False`` compare equal to 1/0
+            # and would otherwise be accepted as chunk numbers.
+            if isinstance(index, bool) or not isinstance(index, int):
+                return None
+            if not 0 <= index < batch_size:
+                return None
+            if index in seen:
+                continue
+            seen.add(index)
+            indices.append(index)
+        return indices
 
     def _screen_batch(
         self, llm, query: str, batch: List[Dict[str, Any]]
     ) -> List[Dict[str, Any]]:
-        """Run one keep/drop call; keep the whole batch on any failure."""
+        """Run one keep/drop call, failing open to the whole batch.
+
+        Both a raised LLM call and an invalid screening answer
+        (``_parse_keep`` returning ``None``) retain every chunk of the batch:
+        prescreen is a relevance hint and must never cost the answer its
+        evidence because the model misbehaved.
+        """
         messages = [
             {"role": "system", "content": _SYSTEM_PROMPT},
             {"role": "user", "content": self._format_batch(query, batch)},
@@ -146,7 +197,14 @@ class PreScreenStage:
             )
             kept_idx = self._parse_keep(response, len(batch))
         except Exception as exc:
-            logger.warning("Prescreen batch failed, keeping batch: %s", exc)
+            logger.warning("Prescreen batch call failed, keeping batch: %s", exc)
+            return list(batch)
+        if kept_idx is None:
+            logger.warning(
+                "Prescreen returned an invalid keep list for a batch of %d chunks; "
+                "keeping the original batch",
+                len(batch),
+            )
             return list(batch)
         return [batch[i] for i in kept_idx]
 
@@ -186,7 +244,19 @@ class PreScreenStage:
             else:
                 screen = tracing.wrap(lambda b: self._screen_batch(llm, query, b))
                 with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                    for batch_result in pool.map(screen, batches):
+                    # Submit every batch first, then collect in submission
+                    # (batch) order. Each future is guarded on its own so an
+                    # unexpected failure in one batch cannot abort collection
+                    # and swallow the other batches' results.
+                    futures = [pool.submit(screen, batch) for batch in batches]
+                    for batch, future in zip(batches, futures):
+                        try:
+                            batch_result = future.result()
+                        except Exception as exc:
+                            logger.warning(
+                                "Prescreen batch future failed, keeping batch: %s", exc
+                            )
+                            batch_result = list(batch)
                         kept.extend(batch_result)
             survivors = kept[: self.config.max_keep]
             span.set(**{"docsgpt.kept_count": len(survivors)})
