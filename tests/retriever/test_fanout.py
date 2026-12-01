@@ -7,6 +7,7 @@ either caller.
 """
 
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -14,10 +15,13 @@ import pytest
 
 from docsgpt.retriever.fanout import (
     DEFAULT_MAX_PARALLEL_SOURCES,
+    DEFAULT_SOURCE_TIMEOUT,
+    SOURCE_DEADLINE_KWARG,
     embed_questions,
     fetch_per_source,
     max_parallel_sources,
     run_source_jobs,
+    source_timeout,
     store_embeddings,
 )
 
@@ -60,9 +64,42 @@ class TestMaxParallelSources:
 
 
 @pytest.mark.unit
+class TestSourceTimeout:
+    def _value(self, configured=...):
+        stub = SimpleNamespace()
+        if configured is not ...:
+            stub.RETRIEVAL_SOURCE_TIMEOUT = configured
+        return source_timeout(stub)
+
+    def test_setting_is_honoured(self):
+        assert self._value(12.5) == 12.5
+
+    def test_zero_means_disabled(self):
+        assert self._value(0) == 0.0
+
+    def test_missing_setting_uses_the_default(self):
+        assert self._value() == DEFAULT_SOURCE_TIMEOUT
+
+    def test_garbage_setting_falls_back_to_the_default(self):
+        assert self._value("soon") == DEFAULT_SOURCE_TIMEOUT
+        assert self._value(None) == DEFAULT_SOURCE_TIMEOUT
+
+    def test_negative_setting_falls_back_to_the_default(self):
+        assert self._value(-2) == DEFAULT_SOURCE_TIMEOUT
+
+    def test_falls_back_to_module_settings(self, monkeypatch):
+        import docsgpt.retriever.fanout as fanout
+
+        monkeypatch.setattr(
+            fanout, "settings", SimpleNamespace(RETRIEVAL_SOURCE_TIMEOUT=7.0)
+        )
+        assert source_timeout() == 7.0
+
+
+@pytest.mark.unit
 class TestRunSourceJobs:
     def test_empty_jobs_returns_empty(self):
-        assert run_source_jobs(Mock(side_effect=AssertionError), []) == []
+        assert run_source_jobs(Mock(side_effect=AssertionError), []) == ([], [])
 
     def test_preserves_job_order(self):
         import time
@@ -73,7 +110,9 @@ class TestRunSourceJobs:
             time.sleep(delays[job])
             return job.upper()
 
-        assert run_source_jobs(_fn, ["a", "b", "c"], workers=3) == ["A", "B", "C"]
+        results, timed_out = run_source_jobs(_fn, ["a", "b", "c"], workers=3)
+        assert results == ["A", "B", "C"]
+        assert timed_out == []
 
     def test_jobs_run_concurrently(self):
         """The barrier only clears if three jobs overlap; a serial loop hangs."""
@@ -83,7 +122,9 @@ class TestRunSourceJobs:
             barrier.wait()
             return job
 
-        assert run_source_jobs(_fn, [1, 2, 3], workers=3) == [1, 2, 3]
+        results, timed_out = run_source_jobs(_fn, [1, 2, 3], workers=3)
+        assert results == [1, 2, 3]
+        assert timed_out == []
 
     def test_single_job_runs_inline(self):
         main_thread = threading.current_thread().name
@@ -93,7 +134,8 @@ class TestRunSourceJobs:
             seen.append(threading.current_thread().name)
             return job
 
-        assert run_source_jobs(_fn, ["only"]) == ["only"]
+        results, _ = run_source_jobs(_fn, ["only"])
+        assert results == ["only"]
         assert seen == [main_thread]
 
     def test_one_worker_runs_inline(self):
@@ -115,7 +157,88 @@ class TestRunSourceJobs:
         cap.assert_called_once_with(3)
 
     def test_accepts_any_iterable_of_jobs(self):
-        assert run_source_jobs(lambda job: job * 2, iter([1, 2])) == [2, 4]
+        results, timed_out = run_source_jobs(lambda job: job * 2, iter([1, 2]))
+        assert results == [2, 4]
+        assert timed_out == []
+
+
+@pytest.mark.unit
+class TestRunSourceJobsDeadline:
+    """A total deadline bounds the whole fan-out, not each job on its own."""
+
+    def test_returns_results_and_no_timeouts_when_everything_finishes(self):
+        results, timed_out = run_source_jobs(
+            lambda job: job.upper(), ["a", "b"], workers=2, deadline=time.monotonic() + 5
+        )
+
+        assert results == ["A", "B"]
+        assert timed_out == []
+
+    def test_a_hung_job_is_abandoned_at_the_deadline(self):
+        release = threading.Event()
+
+        def _fn(job):
+            if job == "slow":
+                release.wait(5)
+            return job
+
+        started = time.monotonic()
+        results, timed_out = run_source_jobs(
+            _fn, ["fast", "slow"], workers=2, deadline=started + 0.2
+        )
+        elapsed = time.monotonic() - started
+        release.set()  # let the orphaned worker finish so the test process exits cleanly
+
+        assert elapsed < 1.0
+        assert results == ["fast", None]
+        assert timed_out == ["slow"]
+
+    def test_the_deadline_measured_from_now_bounds_the_wait(self):
+        started = time.monotonic()
+        results, timed_out = run_source_jobs(
+            lambda job: time.sleep(5) or job,
+            ["a", "b"],
+            workers=2,
+            timeout_seconds=0.15,
+        )
+
+        assert time.monotonic() - started < 1.0
+        assert results == [None, None]
+        assert timed_out == ["a", "b"]
+
+    def test_no_deadline_waits_for_every_job_like_before(self):
+        results, timed_out = run_source_jobs(
+            lambda job: time.sleep(0.05) or job, ["a", "b"], workers=2
+        )
+
+        assert results == ["a", "b"]
+        assert timed_out == []
+
+    def test_the_pool_is_shut_down_when_the_deadline_fires(self):
+        """Resource release: no pool threads outlive the call once jobs unblock."""
+        release = threading.Event()
+        before = set(threading.enumerate())
+
+        run_source_jobs(
+            lambda job: release.wait(5),
+            ["a", "b", "c"],
+            workers=3,
+            timeout_seconds=0.15,
+        )
+        # Unblock the abandoned jobs; their threads must then exit because the
+        # executor was shut down (non-blocking) rather than left running.
+        release.set()
+
+        def mine():
+            return [
+                t for t in threading.enumerate()
+                if t.name.startswith("rag-source") and t not in before
+            ]
+
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and mine():
+            time.sleep(0.02)
+        assert mine() == []
 
 
 @pytest.mark.unit
@@ -289,6 +412,287 @@ class TestFetchPerSource:
         )
 
         assert widths == [3]
+
+
+def _timed_store(name, *, delay=0.0, hits=("hit",)):
+    """A fake store whose ``search`` blocks for ``delay`` and records its calls.
+
+    ``delay`` is a real latency: the wait returns after it on its own, so a
+    fast source finishes inside a normal deadline. A test that needs a source
+    to hang until explicitly released passes a large ``delay`` and sets
+    ``release``; the same event then interrupts it.
+    """
+    release = threading.Event()
+    calls = []
+
+    class _TimedStore:
+        def __init__(self):
+            self._embedding = _fanout_store()._embedding
+            self.release = release
+            self.calls = calls
+            self.closed = False
+
+        def search(self, question, **kwargs):
+            calls.append(kwargs)
+            if delay:
+                # Event.wait: returns True early when released, False after the
+                # delay — one primitive covers both latencies and hangs.
+                release.wait(delay)
+            return [f"{hits[0]}-{name}"]
+
+        def close(self):
+            self.closed = True
+
+    return _TimedStore()
+
+
+@pytest.mark.unit
+class TestFetchPerSourceDeadline:
+    """The configurable total deadline: one slow source can no longer hold the turn."""
+
+    def test_one_waiting_store_is_abandoned_while_fast_sources_answer(self):
+        """Acceptance: latency follows the fast sources, not the hung one."""
+        fast_a = _timed_store("a")
+        slow = _timed_store("slow", delay=5)
+        fast_c = _timed_store("c")
+        stores = {"a": fast_a, "b": slow, "c": fast_c}
+
+        def _search(item, _docsearch, vector, **_kwargs):
+            return stores[item].search("q", query_vector=vector)
+
+        started = time.monotonic()
+        results = fetch_per_source(
+            ["a", "b", "c"],
+            lambda item: stores[item],
+            _search,
+            lambda item: "q",
+            timeout_seconds=0.2,
+        )
+        elapsed = time.monotonic() - started
+        slow.release.set()
+
+        # The slow source is a recorded failure (None); both fast sources answer.
+        assert results == [["hit-a"], None, ["hit-c"]]
+        assert elapsed < 1.0
+
+    def test_completed_sources_keep_configured_order(self):
+        fast_a = _timed_store("a", delay=0.02)
+        slow = _timed_store("slow", delay=5)
+        fast_c = _timed_store("c")
+        stores = {"a": fast_a, "b": slow, "c": fast_c}
+
+        results = fetch_per_source(
+            ["a", "b", "c"],
+            lambda item: stores[item],
+            lambda item, _docsearch, vector, **_kw: stores[item].search("q"),
+            lambda item: "q",
+            timeout_seconds=0.3,
+        )
+        slow.release.set()
+
+        # Slot order is the configured source order even though c finished first.
+        assert [r for r in results if r is not None] == [["hit-a"], ["hit-c"]]
+        assert results[1] is None
+
+    def test_the_deadline_is_handed_to_every_store_client(self):
+        """The same absolute deadline reaches each store's search call."""
+        seen_deadlines = []
+
+        class _CapturingStore:
+            def __init__(self):
+                self._embedding = _fanout_store()._embedding
+
+            def search(self, question, **kwargs):
+                seen_deadlines.append(kwargs.get(SOURCE_DEADLINE_KWARG))
+                return ["hit"]
+
+        store = _CapturingStore()
+        before = time.monotonic()
+        fetch_per_source(
+            ["a", "b", "c"],
+            lambda item: store,
+            lambda item, _docsearch, vector, **kwargs: store.search(
+                "q", query_vector=vector, **{
+                    SOURCE_DEADLINE_KWARG: kwargs.get(SOURCE_DEADLINE_KWARG)
+                }
+            ),
+            lambda item: "q",
+            timeout_seconds=1.0,
+        )
+
+        assert len(seen_deadlines) == 3
+        assert all(isinstance(d, float) for d in seen_deadlines)
+        # One shared absolute deadline for the whole fan-out.
+        assert seen_deadlines[0] == seen_deadlines[1] == seen_deadlines[2]
+        assert seen_deadlines[0] >= before + 1.0 - 0.05
+
+    def test_the_query_is_still_embedded_once_under_a_deadline(self):
+        store = _fanout_store(vector=(4.0,))
+        vectors = []
+
+        fetch_per_source(
+            ["a", "b", "c"],
+            lambda item: store,
+            lambda item, docsearch, vector: vectors.append(vector) or f"hit-{item}",
+            lambda item: "q",
+            timeout_seconds=2.0,
+        )
+
+        assert vectors == [[4.0], [4.0], [4.0]]
+        assert store._embedding.embed_query.call_count == 1
+
+    def test_no_timeout_setting_means_no_deadline(self, monkeypatch):
+        """An unset/zero setting preserves the old unbounded wait."""
+        import docsgpt.retriever.fanout as fanout
+
+        monkeypatch.setattr(
+            fanout,
+            "settings",
+            SimpleNamespace(RETRIEVAL_SOURCE_TIMEOUT=0, EMBEDDINGS_NAME="test-model"),
+        )
+        store = _fanout_store()
+        deadlines = []
+
+        def _search(item, docsearch, vector, **kwargs):
+            deadlines.append(kwargs.get(SOURCE_DEADLINE_KWARG))
+            return item
+
+        results = fetch_per_source(
+            ["a", "b"],
+            lambda item: store,
+            _search,
+            lambda item: "q",
+        )
+
+        assert results == ["a", "b"]
+        # A zero setting forwards no deadline at all.
+        assert deadlines == [None, None]
+
+    def test_a_timeout_frees_its_worker_threads(self):
+        """Resource release: pool threads exit once the abandoned jobs unblock."""
+        slow = _timed_store("slow", delay=5)
+        stores = {"a": _timed_store("a"), "b": slow, "c": _timed_store("c")}
+        before = set(threading.enumerate())
+
+        fetch_per_source(
+            ["a", "b", "c"],
+            lambda item: stores[item],
+            lambda item, _docsearch, vector, **_kw: stores[item].search("q"),
+            lambda item: "q",
+            timeout_seconds=0.15,
+        )
+        slow.release.set()
+
+        # Only the threads this call created matter: another test's abandoned
+        # worker may still be draining, but every thread started here must exit.
+        def mine():
+            return [
+                t for t in threading.enumerate()
+                if t.name.startswith("rag-source") and t not in before
+            ]
+
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and mine():
+            time.sleep(0.02)
+        assert mine() == []
+
+
+@pytest.mark.unit
+class TestFetchPerSourceTimeoutLogging:
+    """Partial success and total failure get distinct, traceable events."""
+
+    def _timeout_records(self, caplog):
+        return [r for r in caplog.records if getattr(r, "event", None) == "retrieval_source_timeout"]
+
+    def test_partial_success_logs_a_warning_and_marks_partial(self, caplog):
+        slow = _timed_store("slow", delay=5)
+        stores = {"a": _timed_store("a"), "b": slow}
+
+        with caplog.at_level("WARNING"):
+            results = fetch_per_source(
+                ["a", "b"],
+                lambda item: stores[item],
+                lambda item, _docsearch, vector, **_kw: stores[item].search("q"),
+                lambda item: "q",
+                timeout_seconds=0.15,
+            )
+        slow.release.set()
+
+        assert results == [["hit-a"], None]
+        (record,) = self._timeout_records(caplog)
+        assert record.levelname == "WARNING"
+        assert record.timed_out_sources == ["b"]
+        assert record.succeeded_count == 1
+        assert record.source_count == 2
+        # Partial success is not the all-failed "degraded" event.
+        assert not _degraded_records(caplog)
+
+    def test_all_sources_timing_out_is_a_degraded_retrieval(self, caplog):
+        slow_one = _timed_store("one", delay=5)
+        slow_two = _timed_store("two", delay=5)
+        stores = {"a": slow_one, "b": slow_two}
+
+        with caplog.at_level("WARNING"):
+            results = fetch_per_source(
+                ["a", "b"],
+                lambda item: stores[item],
+                lambda item, _docsearch, vector, **_kw: stores[item].search("q"),
+                lambda item: "q",
+                timeout_seconds=0.15,
+            )
+        slow_one.release.set()
+        slow_two.release.set()
+
+        assert results == [None, None]
+        # One fan-out, one timeout event naming every abandoned source.
+        (timeout_record,) = self._timeout_records(caplog)
+        assert timeout_record.timed_out_sources == ["a", "b"]
+        (degraded,) = _degraded_records(caplog)
+        assert degraded.levelname == "ERROR"
+        assert degraded.source_count == 2
+
+    def test_mix_of_timeouts_and_failures_all_empty_is_degraded(self, caplog):
+        slow = _timed_store("slow", delay=5)
+        stores = {"a": _timed_store("a"), "b": slow}
+
+        def _search(item, docsearch, vector, **_kwargs):
+            if item == "a":
+                # The fan-out contract: per-source errors are swallowed here
+                # and reported as None, like ClassicRAG._search_source does.
+                return None
+            return stores[item].search("q")
+
+        with caplog.at_level("ERROR"):
+            results = fetch_per_source(
+                ["a", "b"],
+                lambda item: stores[item],
+                _search,
+                lambda item: "q",
+                timeout_seconds=0.15,
+            )
+        slow.release.set()
+
+        assert results == [None, None]
+        assert len(_degraded_records(caplog)) == 1
+
+    def test_embed_failure_and_timeouts_emit_only_one_degraded_event(self, caplog):
+        slow = _timed_store("slow", delay=5)
+        stores = {"a": slow, "b": _timed_store("b")}
+
+        with caplog.at_level("ERROR"):
+            results = fetch_per_source(
+                ["a", "b"],
+                lambda item: _failing_store(_http_error(503)),
+                lambda item, docsearch, vector, **_kw: stores[item].search("q"),
+                lambda item: "q",
+                timeout_seconds=0.15,
+            )
+        slow.release.set()
+
+        # The embedder itself failed (503): no search runs at all, so the
+        # timeout path must not stack a second degraded event on the same turn.
+        assert results == [None, None]
+        assert len(_degraded_records(caplog)) == 1
 
 
 @pytest.mark.unit
@@ -507,7 +911,7 @@ class TestPoolThreadsKeepTheCallersContext:
 
         token = log_context.bind(activity_id="act-9")
         try:
-            seen = run_source_jobs(
+            seen, _ = run_source_jobs(
                 lambda job: log_context.snapshot().get("activity_id"), [1, 2, 3], workers=3
             )
         finally:
@@ -520,7 +924,7 @@ class TestPoolThreadsKeepTheCallersContext:
 
         token = otel_context.attach(otel_context.set_value("probe", "request-ctx"))
         try:
-            seen = run_source_jobs(
+            seen, _ = run_source_jobs(
                 lambda job: otel_context.get_value("probe"), [1, 2, 3], workers=3
             )
         finally:
@@ -539,4 +943,5 @@ class TestPoolThreadsKeepTheCallersContext:
             barrier.wait()
             return var.get()
 
-        assert run_source_jobs(job, ["x", "y"], workers=2) == ["x", "y"]
+        results, _ = run_source_jobs(job, ["x", "y"], workers=2)
+        assert results == ["x", "y"]

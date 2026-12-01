@@ -8,7 +8,11 @@ from psycopg.types.json import Jsonb
 from docsgpt.core.settings import settings
 from docsgpt.utils import strip_null_bytes
 from docsgpt.vectorstore import pgconn
-from docsgpt.vectorstore.base import BaseVectorStore, StagedIndexIncomplete
+from docsgpt.vectorstore.base import (
+    BaseVectorStore,
+    StagedIndexIncomplete,
+    remaining_seconds,
+)
 from docsgpt.vectorstore.document_class import Document
 
 # table name -> IVFFlat ``lists`` (None when the table has no such index)
@@ -344,6 +348,7 @@ class PGVectorStore(BaseVectorStore):
         *args,
         score_threshold: float = None,
         query_vector: Optional[List[float]] = None,
+        search_deadline: Optional[float] = None,
         **kwargs,
     ) -> List[Document]:
         """Search for similar documents using vector similarity.
@@ -357,6 +362,9 @@ class PGVectorStore(BaseVectorStore):
             query_vector: Precomputed embedding of ``question``. Supplied by a
                 caller searching several sources with one query, so the query is
                 embedded once instead of once per store.
+            search_deadline: Absolute monotonic deadline of the whole
+                retrieval; applied as a transaction ``statement_timeout`` so
+                Postgres cancels a hung query itself.
         """
         return [
             doc
@@ -366,6 +374,7 @@ class PGVectorStore(BaseVectorStore):
                 *args,
                 score_threshold=score_threshold,
                 query_vector=query_vector,
+                search_deadline=search_deadline,
                 **kwargs,
             )
         ]
@@ -450,6 +459,7 @@ class PGVectorStore(BaseVectorStore):
         *args,
         score_threshold: float = None,
         query_vector: Optional[List[float]] = None,
+        search_deadline: Optional[float] = None,
         **kwargs,
     ) -> List[tuple]:
         """Same search as :meth:`search`, pairing each hit with its similarity.
@@ -461,14 +471,24 @@ class PGVectorStore(BaseVectorStore):
         Args:
             query_vector: Precomputed embedding of ``question``; when given the
                 store skips embedding the query itself.
+            search_deadline: Absolute monotonic deadline shared by the fan-out;
+                applied as ``statement_timeout`` so the backend cancels a hung
+                query instead of leaving the worker blocked. A cancellation is
+                re-raised as :class:`TimeoutError` so the fan-out records this
+                source as failed rather than silently empty.
         """
         if query_vector is None:
             query_vector = self._embedding.embed_query(question)
 
+        remaining = remaining_seconds(search_deadline)
         conn = self._get_connection()
         cursor = conn.cursor()
 
         try:
+            if remaining is not None:
+                # A bare integer is interpreted as milliseconds; never 0,
+                # which would mean "cancel immediately".
+                cursor.execute(f"SET LOCAL statement_timeout = {max(1, int(remaining * 1000))};")
             # Use cosine distance for similarity search with proper vector formatting
             search_query = self._nearest_sql()
 
@@ -506,6 +526,17 @@ class PGVectorStore(BaseVectorStore):
             return documents
 
         except Exception as e:
+            # A statement_timeout cancellation is the deadline doing its job:
+            # surface it as a TimeoutError so the fan-out records this source as
+            # failed (None) instead of treating an abandoned query as "no hits".
+            if remaining is not None and isinstance(e, self._psycopg.errors.QueryCanceled):
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise TimeoutError(
+                    f"pgvector search for source {self._source_id} canceled by statement_timeout"
+                ) from e
             logging.error(f"Error searching documents: {e}", exc_info=True)
             try:
                 conn.rollback()

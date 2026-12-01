@@ -1,6 +1,6 @@
-from typing import Iterable, List, Tuple
+from typing import Iterable, List, Optional, Tuple
 
-from docsgpt.vectorstore.base import BaseVectorStore
+from docsgpt.vectorstore.base import BaseVectorStore, remaining_seconds
 from docsgpt.core.settings import settings
 from docsgpt.vectorstore.document_class import Document
 
@@ -82,6 +82,7 @@ class ElasticsearchStore(BaseVectorStore):
         index_name=settings.ELASTIC_INDEX,
         *args,
         query_vector=None,
+        search_deadline: Optional[float] = None,
         **kwargs,
     ):
         """Search by kNN + full text, fused with RRF.
@@ -89,6 +90,9 @@ class ElasticsearchStore(BaseVectorStore):
         Args:
             query_vector: Precomputed embedding of ``question``; when given the
                 store skips embedding the query itself.
+            search_deadline: Absolute monotonic deadline shared by the fan-out;
+                applied as the client's per-request ``request_timeout`` so a
+                hung Elasticsearch node releases the call itself.
         """
         vector = query_vector
         if vector is None:
@@ -121,7 +125,14 @@ class ElasticsearchStore(BaseVectorStore):
             },
             "rank": {"rrf": {}},
         }
-        resp = self.docsearch.search(index=self.index_name, query=full_query['query'], size=k, knn=full_query['knn'])
+        request_kwargs = {}
+        remaining = remaining_seconds(search_deadline)
+        if remaining is not None:
+            request_kwargs["request_timeout"] = remaining
+        resp = self.docsearch.search(
+            index=self.index_name, query=full_query['query'], size=k,
+            knn=full_query['knn'], **request_kwargs,
+        )
         # create Documents objects from the results page_content ['_source']['text'], metadata ['_source']['metadata']
         doc_list = []
         for hit in resp['hits']['hits']:

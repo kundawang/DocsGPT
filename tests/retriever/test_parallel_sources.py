@@ -346,6 +346,82 @@ class TestConcurrentSourceSearch:
 
 
 @pytest.mark.unit
+class TestSourceDeadline:
+    """``RETRIEVAL_SOURCE_TIMEOUT``: a hung source is recorded, not waited on."""
+
+    def _hanging_store(self, embedder, src, delay):
+        release = threading.Event()
+
+        class _HangingStore:
+            def __init__(self):
+                self._embedding = embedder
+                self.score_kind = None
+                self.release = release
+
+            def search(self, question, **kwargs):
+                release.wait(delay)
+                return [_make_doc(f"hit {src}", source=src)]
+
+            def search_with_scores(self, question, **kwargs):
+                release.wait(delay)
+                return [(_make_doc(f"hit {src}", source=src), 0.5)]
+
+        return _HangingStore()
+
+    def test_a_hung_source_is_recorded_failed_while_the_rest_answer(
+        self, _patch_llm_creator, monkeypatch
+    ):
+        import docsgpt.retriever.classic_rag as classic_rag
+
+        monkeypatch.setattr(classic_rag.settings, "RETRIEVAL_SOURCE_TIMEOUT", 0.2)
+        embedder = _make_embedder()
+        stores = {
+            "a": _make_store(embedder, [_make_doc("hit a", source="a")]),
+            "b": self._hanging_store(embedder, "b", 5),
+            "c": _make_store(embedder, [_make_doc("hit c", source="c")]),
+        }
+
+        started = time.monotonic()
+        rag = _make_rag()
+        docs = _run(rag, stores)
+        elapsed = time.monotonic() - started
+        stores["b"].release.set()
+
+        assert elapsed < 1.0
+        # Source order is preserved; the hung source's slot is simply absent.
+        assert [d["source"] for d in docs] == ["a", "c"]
+        # The query was still embedded exactly once for the whole retrieval.
+        assert embedder.embed_query.call_count == 1
+        # A timeout is a failure for outcome tracking, indistinguishable from a
+        # raised search to the answer path, distinct from "matched nothing".
+        outcome = rag.last_outcome
+        assert outcome.searched == ("a", "b", "c")
+        assert outcome.failed == ("b",)
+        assert outcome.answered == ("a", "c")
+
+    def test_every_store_receives_the_shared_deadline(self, _patch_llm_creator, monkeypatch):
+        import docsgpt.retriever.classic_rag as classic_rag
+        from docsgpt.retriever.fanout import SOURCE_DEADLINE_KWARG
+
+        monkeypatch.setattr(classic_rag.settings, "RETRIEVAL_SOURCE_TIMEOUT", 2.0)
+        embedder = _make_embedder()
+        stores = {
+            src: _make_store(embedder, [_make_doc(f"hit {src}", source=src)])
+            for src in ("a", "b")
+        }
+
+        _run(_make_rag(source={"question": "q", "active_docs": ["a", "b"]}), stores)
+
+        for store in stores.values():
+            deadline = store.search.call_args.kwargs[SOURCE_DEADLINE_KWARG]
+            assert isinstance(deadline, float)
+        assert (
+            stores["a"].search.call_args.kwargs[SOURCE_DEADLINE_KWARG]
+            == stores["b"].search.call_args.kwargs[SOURCE_DEADLINE_KWARG]
+        )
+
+
+@pytest.mark.unit
 class TestWorkerCap:
     """``RETRIEVAL_MAX_PARALLEL_SOURCES`` bounds the fan-out."""
 

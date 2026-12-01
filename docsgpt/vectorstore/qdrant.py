@@ -3,7 +3,7 @@ import uuid
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from docsgpt.core.settings import settings
-from docsgpt.vectorstore.base import BaseVectorStore
+from docsgpt.vectorstore.base import BaseVectorStore, remaining_seconds
 from docsgpt.vectorstore.document_class import Document
 
 
@@ -99,9 +99,14 @@ class QdrantStore(BaseVectorStore):
             metadata=payload.get("metadata") or {},
         )
 
-    def search(self, question: str, k: int = 2, *args, **kwargs) -> List[Document]:
+    def search(self, question: str, k: int = 2, *args, search_deadline: Optional[float] = None, **kwargs) -> List[Document]:
         """Return the ``k`` nearest chunks for ``question``."""
-        return [doc for doc, _ in self.search_with_scores(question, k, *args, **kwargs)]
+        return [
+            doc
+            for doc, _ in self.search_with_scores(
+                question, k, *args, search_deadline=search_deadline, **kwargs
+            )
+        ]
 
     def search_with_scores(
         self,
@@ -110,6 +115,7 @@ class QdrantStore(BaseVectorStore):
         *args,
         score_threshold: Optional[float] = None,
         query_vector: Optional[List[float]] = None,
+        search_deadline: Optional[float] = None,
         **kwargs,
     ) -> List[Tuple[Document, float]]:
         """Search, pairing each hit with its cosine similarity.
@@ -117,9 +123,16 @@ class QdrantStore(BaseVectorStore):
         Args:
             query_vector: Precomputed embedding of ``question``; when given the
                 store skips embedding the query itself.
+            search_deadline: Absolute monotonic deadline shared by the fan-out;
+                converted to a per-request client timeout. Without it the
+                client's configured ``QDRANT_TIMEOUT`` default applies.
         """
         if query_vector is None:
             query_vector = self._embeddings.embed_query(question)
+        request_kwargs: Dict[str, Any] = {}
+        remaining = remaining_seconds(search_deadline)
+        if remaining is not None:
+            request_kwargs["timeout"] = remaining
         hits = self._client.query_points(
             collection_name=self._collection,
             query=query_vector,
@@ -127,6 +140,7 @@ class QdrantStore(BaseVectorStore):
             limit=k,
             with_payload=True,
             score_threshold=score_threshold,
+            **request_kwargs,
         ).points
         return [(self._to_document(hit.payload), hit.score) for hit in hits]
 

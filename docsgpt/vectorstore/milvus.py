@@ -6,7 +6,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from docsgpt.core.optional_deps import require
 from docsgpt.core.settings import settings
-from docsgpt.vectorstore.base import BaseVectorStore
+from docsgpt.vectorstore.base import BaseVectorStore, remaining_seconds
 from docsgpt.vectorstore.document_class import Document
 
 
@@ -107,9 +107,14 @@ class MilvusStore(BaseVectorStore):
             metadata=row.get("metadata") or {},
         )
 
-    def search(self, question: str, k: int = 2, *args, **kwargs) -> List[Document]:
+    def search(self, question: str, k: int = 2, *args, search_deadline: Optional[float] = None, **kwargs) -> List[Document]:
         """Return the ``k`` nearest chunks for ``question``."""
-        return [doc for doc, _ in self.search_with_scores(question, k, *args, **kwargs)]
+        return [
+            doc
+            for doc, _ in self.search_with_scores(
+                question, k, *args, search_deadline=search_deadline, **kwargs
+            )
+        ]
 
     def search_with_scores(
         self,
@@ -118,6 +123,7 @@ class MilvusStore(BaseVectorStore):
         *args,
         score_threshold: Optional[float] = None,
         query_vector: Optional[List[float]] = None,
+        search_deadline: Optional[float] = None,
         **kwargs,
     ) -> List[Tuple[Document, float]]:
         """Search, pairing each hit with its cosine similarity.
@@ -125,15 +131,23 @@ class MilvusStore(BaseVectorStore):
         Args:
             query_vector: Precomputed embedding of ``question``; when given the
                 store skips embedding the query itself.
+            search_deadline: Absolute monotonic deadline shared by the fan-out;
+                converted to the client's per-request ``timeout``. Without it
+                pymilvus uses its own default.
         """
         if query_vector is None:
             query_vector = self._embeddings.embed_query(question)
+        request_kwargs: Dict[str, Any] = {}
+        remaining = remaining_seconds(search_deadline)
+        if remaining is not None:
+            request_kwargs["timeout"] = remaining
         results = self._client.search(
             collection_name=self._collection,
             data=[query_vector],
             filter=self._filter,
             limit=k,
             output_fields=["text", "metadata"],
+            **request_kwargs,
         )
         hits = results[0] if results else []
         out = []

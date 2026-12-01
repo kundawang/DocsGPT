@@ -1,6 +1,7 @@
 import hashlib
 import logging
 import threading
+import time
 from abc import ABC, abstractmethod
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
@@ -13,6 +14,38 @@ from docsgpt.vectorstore.model_registry import (
     max_input_tokens_for,
     resolve,
 )
+
+#: Keyword under which :mod:`docsgpt.retriever.fanout` forwards the retrieval's
+#: absolute ``time.monotonic()`` deadline to a store's ``search``. Stores turn
+#: it into their native per-request timeout via :func:`remaining_seconds`;
+#: stores that cannot enforce it swallow the kwarg like any other they ignore.
+SOURCE_DEADLINE_KWARG = "search_deadline"
+
+#: Smallest timeout handed to a client: an expired deadline still issues the
+#: request rather than passing 0, which several drivers treat as "no timeout".
+_MIN_REMAINING_SECONDS = 0.001
+
+
+def remaining_seconds(deadline: Optional[float]) -> Optional[float]:
+    """Convert an absolute monotonic deadline to seconds left, or ``None``.
+
+    The fan-out shares one deadline across every source so a slow source can
+    no longer hold the whole retrieval; each store client needs the value as a
+    *remaining* timeout because its request starts at a slightly different
+    instant. A missing or malformed deadline means "no client-side timeout" and
+    leaves the driver's own default in force; an already-expired deadline
+    clamps to a positive floor instead of zero.
+
+    Args:
+        deadline: Absolute ``time.monotonic()`` timestamp, or ``None``.
+
+    Returns:
+        float | None: Seconds remaining (at least ``_MIN_REMAINING_SECONDS``),
+        or ``None`` when no deadline applies.
+    """
+    if not isinstance(deadline, (int, float)) or isinstance(deadline, bool):
+        return None
+    return max(_MIN_REMAINING_SECONDS, deadline - time.monotonic())
 
 
 def _key_fingerprint(api_key: Optional[str]) -> str:
@@ -527,6 +560,13 @@ class BaseVectorStore(ABC):
         instead of once per store. A store that cannot use it must still swallow
         the kwarg (every signature here ends in ``**kwargs``) and embed the
         question itself.
+
+        Implementations also accept the optional
+        ``SOURCE_DEADLINE_KWARG`` kwarg: the retrieval's absolute
+        ``time.monotonic()`` deadline. Remote backends convert it with
+        :func:`remaining_seconds` and apply it as the client request timeout so
+        a hung source is released by the driver, not only by the fan-out; local
+        backends and custom stores simply swallow it.
         """
         pass
 

@@ -185,6 +185,7 @@ class ClassicRAG(BaseRetriever):
         score_threshold: Optional[float],
         query_vector: Optional[List[float]] = None,
         candidate_k: Optional[int] = None,
+        search_deadline: Optional[float] = None,
     ):
         """Fetch candidate hits for one vector store (vector search).
 
@@ -199,6 +200,9 @@ class ClassicRAG(BaseRetriever):
                 again; stores that don't support it ignore the kwarg.
             candidate_k: The source's share of a rerank pool, passed only when
                 there is one; the fetch is raised to it.
+            search_deadline: Absolute ``time.monotonic()`` deadline shared by
+                the whole fan-out; forwarded to the store client as its request
+                timeout. Stores that cannot enforce it ignore the kwarg.
         """
         # ``score_threshold`` is honoured by the cosine-similarity stores
         # (pgvector, mongodb, qdrant, milvus) and safely ignored by stores
@@ -210,6 +214,8 @@ class ClassicRAG(BaseRetriever):
             search_kwargs["score_threshold"] = score_threshold
         if query_vector is not None:
             search_kwargs["query_vector"] = query_vector
+        if search_deadline is not None:
+            search_kwargs["search_deadline"] = search_deadline
         if self.include_scores:
             return docsearch.search_with_scores(question, **search_kwargs)
         return docsearch.search(question, **search_kwargs)
@@ -280,13 +286,17 @@ class ClassicRAG(BaseRetriever):
         plan: Dict[str, Any],
         docsearch=None,
         query_vector: Optional[List[float]] = None,
+        search_deadline: Optional[float] = None,
     ) -> Optional[Tuple[Any, Optional[str]]]:
         """Search one source, returning ``(candidates, score_kind)``.
 
         Builds the vector store when not supplied, so each worker thread owns
         its own store instance (and therefore its own DB connection). Errors are
         logged and reported as ``None`` so one bad source cannot take the rest
-        of the retrieval down with it.
+        of the retrieval down with it. ``search_deadline`` is the fan-out's
+        shared absolute deadline, forwarded to the store client so a hung
+        source releases its own request at roughly the same time the pool
+        stops waiting for it.
         """
         span = start_source_search_span(
             plan["id"],
@@ -309,6 +319,7 @@ class ClassicRAG(BaseRetriever):
                 plan["src_k"],
                 plan["score_threshold"],
                 query_vector=query_vector,
+                search_deadline=search_deadline,
                 **pool,
             )
             score_kind = self._score_kind(docsearch) if self.include_scores else None

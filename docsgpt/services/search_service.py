@@ -103,12 +103,16 @@ def _search_one(
     query: str,
     k: int,
     query_vector: Optional[List[float]],
+    search_deadline: Optional[float] = None,
 ) -> Optional[List[Any]]:
     """Search one source, returning its hits or ``None`` when it fails.
 
     Builds the vector store when not supplied, so each worker thread owns its
     own store instance (and therefore its own DB connection). Errors are logged
     and reported as ``None`` so one broken index cannot take the rest down.
+    ``search_deadline`` is the fan-out's shared absolute deadline; it reaches
+    the store client as its per-request timeout and is ignored by stores that
+    have no timeout channel.
     """
     try:
         if docsearch is None:
@@ -118,6 +122,8 @@ def _search_one(
         search_kwargs: Dict[str, Any] = {"k": k}
         if query_vector is not None:
             search_kwargs["query_vector"] = query_vector
+        if search_deadline is not None:
+            search_kwargs["search_deadline"] = search_deadline
         return docsearch.search(query, **search_kwargs)
     except Exception as e:
         logger.error(
@@ -141,10 +147,11 @@ def _fetch_sources(
         lambda source_id: VectorCreator.create_vectorstore(
             settings.VECTOR_STORE, source_id, settings.EMBEDDINGS_KEY
         ),
-        lambda source_id, docsearch, query_vector: _search_one(
-            source_id, docsearch, query, k, query_vector
+        lambda source_id, docsearch, query_vector, **kwargs: _search_one(
+            source_id, docsearch, query, k, query_vector, kwargs.get("search_deadline")
         ),
         lambda _source_id: query,
+        label_of=lambda source_id: source_id,
     )
 
 

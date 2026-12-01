@@ -65,6 +65,7 @@ class HybridRetriever(ClassicRAG):
         score_threshold: Optional[float],
         query_vector: Optional[List[float]] = None,
         candidate_k: Optional[int] = None,
+        search_deadline: Optional[float] = None,
     ) -> List[Any]:
         """Return RRF-fused vector+keyword hits for one vector store.
 
@@ -83,6 +84,8 @@ class HybridRetriever(ClassicRAG):
         vector_kwargs = {"k": fetch_k}
         if query_vector is not None:
             vector_kwargs["query_vector"] = query_vector
+        if search_deadline is not None:
+            vector_kwargs["search_deadline"] = search_deadline
         vector_hits = docsearch.search(question, **vector_kwargs)
         keyword_hits = docsearch.keyword_search(question, k=fetch_k)
         fused = fuse_with_scores(vector_hits, keyword_hits)

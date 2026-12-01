@@ -211,6 +211,52 @@ class TestSearchResults:
         assert len(results) == 1
         assert results[0]["text"] == "ok content"
 
+    def test_a_hung_source_is_abandoned_at_the_deadline(self, monkeypatch):
+        import threading
+        import time
+
+        from docsgpt.core.settings import settings as real_settings
+        from docsgpt.retriever.fanout import SOURCE_DEADLINE_KWARG
+
+        monkeypatch.setattr(real_settings, "RETRIEVAL_SOURCE_TIMEOUT", 0.2)
+        agent = {
+            "extra_source_ids": ["fast", "slow"],
+            "source_id": None,
+            "user_id": "owner",
+        }
+        release = threading.Event()
+        fast_vs = MagicMock()
+        fast_vs.search.return_value = [
+            {"text": "fast content", "metadata": {"title": "Fast"}}
+        ]
+        slow_vs = MagicMock()
+
+        def _slow_search(*args, **kwargs):
+            # The deadline must reach the client call itself.
+            assert isinstance(kwargs.get(SOURCE_DEADLINE_KWARG), float)
+            release.wait(5)
+            return []
+
+        slow_vs.search.side_effect = _slow_search
+
+        def create_vs(store, source_id, key):
+            return slow_vs if source_id == "slow" else fast_vs
+
+        started = time.monotonic()
+        with _fake_db_readonly(agent), patch(
+            "docsgpt.services.search_service.VectorCreator.create_vectorstore",
+            side_effect=create_vs,
+        ):
+            results = search("k", "q", 5)
+        elapsed = time.monotonic() - started
+        release.set()
+
+        assert elapsed < 1.0
+        assert len(results) == 1
+        assert results[0]["text"] == "fast content"
+        # The fast source's client received the same shared deadline.
+        assert SOURCE_DEADLINE_KWARG in fast_vs.search.call_args.kwargs
+
     def test_uses_filename_when_title_missing(self):
         agent = {"source_id": "src-1", "extra_source_ids": [], "user_id": "owner"}
         fake_vs = MagicMock()

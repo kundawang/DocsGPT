@@ -20,6 +20,17 @@ class RetrievalSettings(SettingsGroup):
         ge=1,
         description="Concurrent per-source searches in one retrieval; the query is embedded once and shared.",
     )
+    RETRIEVAL_SOURCE_TIMEOUT: float = Field(
+        default=30.0,
+        ge=0,
+        description=(
+            "Total wall-clock deadline in seconds for the per-source searches of one retrieval. "
+            "A source still running when the deadline fires is recorded as failed and skipped while "
+            "the sources that already answered are merged in source order; 0 disables the deadline "
+            "and waits for every source. The remaining time is also forwarded to each vector store "
+            "client as its request timeout."
+        ),
+    )
     PER_SOURCE_RETRIEVAL_ENABLED: bool = Field(
         default=True,
         description="Kill-switch for per-source retrieval dispatch; False collapses to a single retriever.",

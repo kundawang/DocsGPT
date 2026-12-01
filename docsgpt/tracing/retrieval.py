@@ -93,6 +93,37 @@ def mark_retrieval_degraded(*, status_code: Optional[int] = None) -> None:
     )
 
 
+def mark_retrieval_partial(
+    *, succeeded: int, source_count: int, timed_out: Iterable[Any] = ()
+) -> None:
+    """Flag the open ``retrieval`` span: some sources answered, some did not.
+
+    Distinct from :func:`mark_retrieval_degraded`: the turn still has real
+    context to answer from, but one or more attached sources never returned,
+    so the trace must not look like a complete retrieval either.
+
+    Args:
+        succeeded: Sources whose search returned (empty result sets included).
+        source_count: Sources the retrieval was supposed to cover.
+        timed_out: Ids of the sources abandoned at the deadline.
+    """
+    trace = core.current_trace()
+    if trace is None:
+        return
+    span = trace.current_parent()
+    if not isinstance(span, core.Span) or span.kind != core.KIND_RETRIEVAL:
+        return
+    timed_out_ids = [str(source_id) for source_id in timed_out if source_id]
+    span.set(
+        **{
+            "docsgpt.retrieval_partial": True,
+            "docsgpt.retrieval_succeeded_sources": succeeded,
+            "docsgpt.retrieval_source_count": source_count,
+            "docsgpt.retrieval_timed_out_sources": timed_out_ids or None,
+        }
+    )
+
+
 def start_embedding_span(model: Optional[str], *, inputs: int = 1, **attributes: Any) -> Any:
     """Open an ``embeddings`` span for a query embedding (leaf)."""
     base = {

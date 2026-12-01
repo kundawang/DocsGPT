@@ -3,7 +3,7 @@ from functools import cached_property
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from docsgpt.core.settings import settings
-from docsgpt.vectorstore.base import BaseVectorStore, InvalidChunkMetadataError
+from docsgpt.vectorstore.base import BaseVectorStore, InvalidChunkMetadataError, remaining_seconds
 from docsgpt.vectorstore.document_class import Document
 
 
@@ -56,7 +56,7 @@ class MongoDBVectorStore(BaseVectorStore):
     score_kind = "cosine_similarity"
 
     def search(
-        self, question, k=2, *args, score_threshold=None, query_vector=None, **kwargs
+        self, question, k=2, *args, score_threshold=None, query_vector=None, search_deadline=None, **kwargs
     ):
         """Search via Atlas ``$vectorSearch``.
 
@@ -67,6 +67,9 @@ class MongoDBVectorStore(BaseVectorStore):
                 results scoring below it are dropped.
             query_vector: Precomputed embedding of ``question``, so a caller
                 searching several sources embeds the query only once.
+            search_deadline: Absolute monotonic deadline shared by the fan-out;
+                applied as the aggregation cursor's ``maxTimeMS`` so Atlas
+                cancels a hung search itself.
         """
         return [
             doc
@@ -76,18 +79,20 @@ class MongoDBVectorStore(BaseVectorStore):
                 *args,
                 score_threshold=score_threshold,
                 query_vector=query_vector,
+                search_deadline=search_deadline,
                 **kwargs,
             )
         ]
 
     def search_with_scores(
-        self, question, k=2, *args, score_threshold=None, query_vector=None, **kwargs
+        self, question, k=2, *args, score_threshold=None, query_vector=None, search_deadline=None, **kwargs
     ):
         """Same search as :meth:`search`, pairing each hit with its score.
 
         The score is Atlas' ``vectorSearchScore`` — the same quantity
         ``score_threshold`` is compared against. ``query_vector`` skips the
         per-store query embedding when the caller already has one.
+        ``search_deadline`` bounds the server-side work via ``maxTimeMS``.
         """
         if query_vector is None:
             query_vector = self._embedding.embed_query(question)
@@ -108,7 +113,12 @@ class MongoDBVectorStore(BaseVectorStore):
         if score_threshold is not None:
             pipeline.append({"$match": {"_score": {"$gte": float(score_threshold)}}})
 
-        cursor = self._collection.aggregate(pipeline)
+        aggregate_kwargs: Dict[str, Any] = {}
+        remaining = remaining_seconds(search_deadline)
+        if remaining is not None:
+            # Whole milliseconds, floored at 1: maxTimeMS=0 means "no limit".
+            aggregate_kwargs["maxTimeMS"] = max(1, int(remaining * 1000))
+        cursor = self._collection.aggregate(pipeline, **aggregate_kwargs)
 
         results = []
         for doc in cursor:

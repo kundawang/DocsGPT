@@ -50,10 +50,36 @@ class TestFanout:
                 return i
 
         with tracing.span(tracing.KIND_RETRIEVAL, "retrieval") as outer:
-            assert fanout.run_source_jobs(job, [1, 2, 3]) == [1, 2, 3]
+            results, timed_out = fanout.run_source_jobs(job, [1, 2, 3])
+            assert results == [1, 2, 3]
+            assert timed_out == []
         searches = [s for s in trace.spans if s.kind == tracing.KIND_SEARCH]
         assert len(searches) == 3
         assert all(s.parent_id == outer.id for s in searches)
+
+    def test_a_partial_retrieval_is_marked_distinct_from_degraded(self, trace):
+        from docsgpt.tracing.retrieval import mark_retrieval_partial
+
+        with tracing.span(tracing.KIND_RETRIEVAL, "retrieval") as outer:
+            mark_retrieval_partial(succeeded=2, source_count=3, timed_out=["c"])
+
+        attrs = outer.attributes
+        assert attrs["docsgpt.retrieval_partial"] is True
+        assert attrs["docsgpt.retrieval_succeeded_sources"] == 2
+        assert attrs["docsgpt.retrieval_source_count"] == 3
+        assert attrs["docsgpt.retrieval_timed_out_sources"] == ["c"]
+        # Partial and degraded are separate signals: the partial flag must not
+        # also flip the all-failed degraded flag.
+        assert "docsgpt.retrieval_degraded" not in attrs
+
+    def test_a_degraded_retrieval_is_not_marked_partial(self, trace):
+        from docsgpt.tracing.retrieval import mark_retrieval_degraded
+
+        with tracing.span(tracing.KIND_RETRIEVAL, "retrieval") as outer:
+            mark_retrieval_degraded(status_code=None)
+
+        assert outer.attributes["docsgpt.retrieval_degraded"] is True
+        assert "docsgpt.retrieval_partial" not in outer.attributes
 
 
 class TestClassicRAG:
