@@ -196,6 +196,25 @@ def test_ref_of_a_resent_copy_resolves_to_the_first_upload(monkeypatch):
 
 
 @pytest.mark.unit
+def test_same_name_and_size_without_hash_refs_each_resolve_their_own_row(monkeypatch):
+    """Same name + size but different content and no hash: F1/F2 disambiguate.
+
+    The sandbox bridge resolves an ``F#`` ref through ``assign_refs`` exactly
+    like the turn's manifest. The old name/size collapse gave both rows F1,
+    so F2 resolved to nothing and the second file could not be bridged.
+    """
+    _patch_bridge(monkeypatch)
+    first = {**_attachment(filename="dup.pdf", path="up/dup-1.pdf"), "size": 4096}
+    second = {**_attachment(filename="dup.pdf", path="up/dup-2.pdf"), "size": 4096}
+    _FakeAttachmentsRepo.rows = {a["id"]: a for a in (first, second)}
+    conversation = [first, second]
+    assert match_attachment(conversation, "F1", USER)["id"] == first["id"]
+    assert match_attachment(conversation, "F2", USER)["id"] == second["id"]
+    # A forged/unknown ref still fails closed.
+    assert match_attachment(conversation, "F3", USER) is None
+
+
+@pytest.mark.unit
 def test_ref_match_rechecks_the_owner(monkeypatch):
     _patch_bridge(monkeypatch)
     foreign = _attachment(filename="x.csv", user_id="someone-else")

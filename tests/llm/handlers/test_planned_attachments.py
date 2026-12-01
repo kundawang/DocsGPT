@@ -213,6 +213,39 @@ class TestNative:
         prepared = _prepare(agent)
         assert agent._calculate_current_context_tokens(prepared) >= 30_000
 
+    def test_two_same_named_sized_images_without_hash_are_both_sent_natively(self):
+        # Two distinct images sharing a name and size but with different ids
+        # and bytes (no content_hash): the planner must give them F1/F2 and
+        # the merge must hand both rows to the provider as native parts, with
+        # the order note naming both refs. Collapsing on name/size used to
+        # send only the first image.
+        img1 = {
+            "id": "i1",
+            "filename": "shot.png",
+            "mime_type": "image/png",
+            "size": 777,
+            "path": "up/shot-1.png",
+            "content": "",
+            "token_count": 0,
+            "metadata": {"extraction": {"status": "ok"}},
+        }
+        img2 = {
+            **img1,
+            "id": "i2",
+            "path": "up/shot-2.png",
+            "metadata": {"extraction": {"status": "ok"}},
+        }
+        agent = _agent([img1, img2], types=["image/png"])
+
+        prepared = _prepare(agent)
+
+        assert [f.ref for f in agent.attachment_plan.files] == ["F1", "F2"]
+        assert [f.attachment["id"] for f in agent.attachment_plan.files] == ["i1", "i2"]
+        sent = agent.llm.prepare_messages_with_attachments.call_args[0][1]
+        assert [a["id"] for a in sent] == ["i1", "i2"]
+        user = _user_text(prepared[-1])
+        assert "Files attached after this message, in order: F1 shot.png, F2 shot.png." in user
+
 
 class TestSyntheticPdf:
     """A vision model without native PDF gets PDFs as page images."""

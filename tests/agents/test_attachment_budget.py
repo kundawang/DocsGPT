@@ -5,12 +5,14 @@ import pytest
 from docsgpt.agents.attachment_budget import (
     MIN_PARTIAL_TOKENS,
     assign_refs,
+    plan_listing,
     SPREADSHEET_PREVIEW_TOKENS,
     AttachmentPlan,
     FileStatus,
     compute_attachment_budget,
     plan_attachments,
 )
+from docsgpt.agents.attachment_context import render_attachment_block
 from docsgpt.agents.turn_capabilities import TurnCapabilities
 
 pytestmark = pytest.mark.unit
@@ -282,13 +284,118 @@ class TestDedupeAndRefs:
         plan = plan_attachments([a, b], caps(), budget=50_000)
         assert [f.attachment_ids for f in plan.files] == [(a["id"], b["id"])]
 
-    def test_filename_and_size_fallback(self):
-        a = att("same.txt", 500, size=1234)
-        b = att("same.txt", 500, size=1234)
-        c = att("same.txt", 500)  # unknown size never collapses
+    def test_name_and_size_alone_never_collapse_without_a_hash(self):
+        # Name and byte size are not content identity: four rows named
+        # "same.txt", two of them also sharing a size but holding different
+        # bytes, are four conversation files with four refs.
+        a = att("same.txt", 500, size=1234, content="alpha body")
+        b = att("same.txt", 500, size=1234, content="beta body")
+        c = att("same.txt", 500)  # unknown size
         d = att("same.txt", 500)
         plan = plan_attachments([a, b, c, d], caps(), budget=50_000)
-        assert len(plan.files) == 3
+        assert [f.ref for f in plan.files] == ["F1", "F2", "F3", "F4"]
+        assert [f.attachment_ids[0] for f in plan.files] == [a["id"], b["id"], c["id"], d["id"]]
+        assert plan.for_attachment(a["id"]).ref == "F1"
+        assert plan.for_attachment(b["id"]).ref == "F2"
+
+    def test_same_name_and_size_different_content_get_distinct_refs(self):
+        # The incident: two attachments with the same name and size but
+        # different content, both in this turn, no content_hash (legacy row
+        # or a fingerprint that failed). The second must not share F1 or be
+        # skipped; the manifest, listing and inlined sections name both.
+        a = att("report.pdf", 100, mime="application/pdf", size=4096, content="ALPHA-REPORT")
+        b = att("report.pdf", 100, mime="application/pdf", size=4096, content="BETA-REPORT")
+        plan = plan_attachments([a, b], caps(attachments_tool=True), budget=50_000)
+
+        assert [f.ref for f in plan.files] == ["F1", "F2"]
+        assert [f.attachment_ids for f in plan.files] == [(a["id"],), (b["id"],)]
+        assert plan.files[0].attachment is a
+        assert plan.files[1].attachment is b
+        assert [f.status for f in plan.files] == [FileStatus.INLINE, FileStatus.INLINE]
+
+        listing = plan_listing(plan)
+        assert [(entry["ref"], entry["id"], entry["filename"]) for entry in listing] == [
+            ("F1", a["id"], "report.pdf"),
+            ("F2", b["id"], "report.pdf"),
+        ]
+
+        block = render_attachment_block(plan)
+        assert 'ref="F1" name="report.pdf"' in block
+        assert 'ref="F2" name="report.pdf"' in block
+        assert "ALPHA-REPORT" in block and "BETA-REPORT" in block
+
+        # The ref assignment the attachments tool and the sandbox bridge
+        # rebuild from the same id lists agrees with the plan exactly.
+        refs = assign_refs([a, b])
+        assert [(f.ref, f.attachment_ids) for f in refs] == [
+            (f.ref, f.attachment_ids) for f in plan.files
+        ]
+
+    def test_same_hash_reupload_in_one_turn_still_merges(self):
+        # A true duplicate upload (same bytes, recorded hash) keeps the merge:
+        # one ref, both attachment ids on it, content inlined only once.
+        a = att("a.pdf", 500, size=1000, content_hash="h1", content="same bytes")
+        b = att("a (1).pdf", 500, size=1000, content_hash="h1", content="same bytes")
+        c = att("c.pdf", 500, content_hash="h2")
+        plan = plan_attachments([a, b, c], caps(attachments_tool=True), budget=50_000)
+        assert [f.ref for f in plan.files] == ["F1", "F2"]
+        assert plan.files[0].attachment_ids == (a["id"], b["id"])
+        assert plan.for_attachment(b["id"]).ref == "F1"
+        # The collapsed ref spends one file's overhead, not two copies.
+        assert plan.files[0].shown_tokens == 500
+        assert plan.files[0].inline_tokens == 500 + 40
+        assert plan.inline_tokens == 2 * (500 + 40)
+
+    def test_same_hash_reupload_across_turns_merges_onto_the_earlier_ref(self):
+        old = att("contract.pdf", 5_000, content_hash="h")
+        old.pop("content")  # earlier-turn rows are loaded without their text
+        again = att("contract.pdf", 5_000, content_hash="h", content="the text")
+        plan = plan_attachments([again], caps(attachments_tool=True), budget=50_000, earlier=[old])
+        assert len(plan.files) == 1
+        planned = plan.files[0]
+        assert planned.ref == "F1"
+        assert planned.attachment_ids == (old["id"], again["id"])
+        assert planned.status == FileStatus.EARLIER
+        assert plan.for_attachment(again["id"]) is planned
+        assert plan_listing(plan)[0]["id"] == old["id"]
+
+    def test_legacy_session_rows_without_hash_keep_each_own_id_across_turns(self):
+        # Old sessions predate content_hash: two same-named, same-sized files
+        # in the earlier turn and two in this one are four distinct files, in
+        # upload order, each reachable by its own F ref and attachment id.
+        old1 = att("ledger.csv", 100, mime="text/csv", size=2048, content="OLD-ONE")
+        old2 = att("ledger.csv", 100, mime="text/csv", size=2048, content="OLD-TWO")
+        cur1 = att("ledger.csv", 100, mime="text/csv", size=2048, content="CUR-ONE")
+        cur2 = att("ledger.csv", 100, mime="text/csv", size=2048, content="CUR-TWO")
+
+        plan = plan_attachments(
+            [cur1, cur2], caps(attachments_tool=True), budget=50_000, earlier=[old1, old2]
+        )
+        assert [(f.ref, f.attachment_ids[0], f.status) for f in plan.files] == [
+            ("F1", old1["id"], FileStatus.EARLIER),
+            ("F2", old2["id"], FileStatus.EARLIER),
+            ("F3", cur1["id"], FileStatus.INLINE),
+            ("F4", cur2["id"], FileStatus.INLINE),
+        ]
+        assert [plan.for_attachment(r["id"]).ref for r in (old1, old2, cur1, cur2)] == [
+            "F1", "F2", "F3", "F4",
+        ]
+
+        split = assign_refs([cur1, cur2], [old1, old2])
+        assert [(f.ref, f.attachment_ids) for f in split] == [
+            (f.ref, f.attachment_ids) for f in plan.files
+        ]
+        flat = assign_refs([old1, old2, cur1, cur2])
+        assert [(f.ref, f.attachment_ids[0]) for f in flat] == [
+            ("F1", old1["id"]), ("F2", old2["id"]), ("F3", cur1["id"]), ("F4", cur2["id"]),
+        ]
+        assert [entry["id"] for entry in plan_listing(plan)] == [
+            old1["id"], old2["id"], cur1["id"], cur2["id"],
+        ]
+
+        block = render_attachment_block(plan)
+        for ref in ("F1", "F2", "F3", "F4"):
+            assert f"- {ref} ledger.csv |" in block
 
     def test_refs_follow_upload_order_across_the_conversation(self):
         earlier = [att("old1.txt", 500), att("old2.txt", 500)]

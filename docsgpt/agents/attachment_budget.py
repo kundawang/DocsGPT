@@ -7,8 +7,12 @@ budget, then message building, the context gate and the LLM handler all read
 the same plan:
 
 * every file gets a stable conversation-scoped ref ``F1..Fn`` in upload order
-  (earlier turns first), with re-sent copies collapsed onto the first ref by
-  ``content_hash`` (falling back to filename and byte size);
+  (earlier turns first); re-sent copies are collapsed onto the first ref only
+  when they share a reliable ``content_hash`` (sha256 of the bytes). Rows
+  without a hash — older sessions stored before the hash column existed, or a
+  fingerprint that failed — keep their own attachment id and ref: a filename
+  and byte size are not content identity, since two different files can share
+  both and would otherwise merge onto one ``F#`` and the later one be skipped;
 * files from earlier turns are never inlined again (status ``earlier``);
 * this turn's files are walked in upload order: a file that fits whole is
   inlined (as a native part when the model reads its type, else as text); a
@@ -318,7 +322,12 @@ def compute_attachment_budget(
 
 
 class _RefRegistry:
-    """Hands out conversation refs in upload order, collapsing re-sent copies."""
+    """Hands out conversation refs in upload order, collapsing identical content.
+
+    Collapse identity is ``_dedupe_key``: a shared ``content_hash`` merges
+    re-sent copies; hash-less rows key by their own attachment id, so a
+    same-named, same-sized but different file never shares a ref.
+    """
 
     def __init__(self) -> None:
         self.files: List[PlannedFile] = []
@@ -614,13 +623,21 @@ def _extraction(row: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _dedupe_key(row: Dict[str, Any]) -> Tuple[Any, ...]:
-    """Content hash, else filename plus a known size, else the row itself."""
+    """Identity under which rows collapse onto one conversation ref.
+
+    A ``content_hash`` (sha256 of the original bytes, as a column or in
+    ``metadata``) is the only reliable content identity: rows sharing it are
+    re-sends of the same file and merge, with every attachment id kept on the
+    ref. Without a hash — rows from sessions that predate the hash column, or
+    an upload whose fingerprint failed — the row keys by its own attachment
+    id. Filename and byte size are deliberately not used: two distinct files
+    can have the same name and size, and collapsing them would give the later
+    one the first file's ``F#`` and drop its content from the turn. The id key
+    also merges the same row appearing in both the earlier and current lists.
+    """
     content_hash = row.get("content_hash") or _metadata(row).get("content_hash")
     if content_hash:
         return ("hash", str(content_hash))
-    size = row.get("size")
-    if isinstance(size, int) and size > 0 and row.get("filename"):
-        return ("name_size", str(row["filename"]), size)
     return ("id", _attachment_id(row))
 
 

@@ -305,3 +305,42 @@ def test_tool_refs_match_the_planner_when_an_earlier_file_is_resent():
     with patch.object(tool, "_load_rows", return_value=[x, a]):
         mine = {p.ref: p.attachment["id"] for p in tool.AttachmentsTool(config).files()}
     assert mine == planner
+
+
+def test_same_name_and_size_without_hash_get_separate_tool_refs(
+    agent_base_params, mock_llm, mock_llm_creator, mock_llm_handler_creator, client_tools, log_context
+):
+    """The tool rebuilds the planner's F refs for two hash-less same-name files.
+
+    Two attachments sharing name and size but with different ids and content
+    must be F1 and F2 in both the turn's plan/config and the tool's own ref
+    assignment, so ``attachments_read(ref="F2")`` reaches the second file.
+    """
+    from docsgpt.agents.tools import attachments as tool_mod
+
+    files = [
+        text_att("dup.txt", 300, "id-dup-1"),
+        text_att("dup.txt", 300, "id-dup-2"),
+    ]
+    for row in files:
+        row["size"] = 4096  # same declared size, no content_hash anywhere
+    agent = make(ClassicAgent, agent_base_params, mock_llm, attachments=files)
+    captured = capture_tools(agent)
+    run(agent, log_context)
+
+    config = captured["tools_dict"][ATTACHMENTS_TOOL_ID]["config"]
+    assert config["current_ids"] == ["id-dup-1", "id-dup-2"]
+    assert set(config["plan"]) == {"F1", "F2"}
+    assert config["plan"]["F1"]["status"] == "inline"
+    assert config["plan"]["F2"]["status"] == "inline"
+
+    with patch.object(tool_mod, "_load_rows", return_value=files):
+        attachments_tool = tool_mod.AttachmentsTool(config)
+        refs = {planned.ref: planned.attachment["id"] for planned in attachments_tool.files()}
+        assert refs == {"F1": "id-dup-1", "F2": "id-dup-2"}
+        second, wanted = attachments_tool._find("F2")
+        assert wanted == "F2"
+        assert second.attachment_ids == ("id-dup-2",)
+        # The listing the model calls attachments_list with names both refs.
+        listing = attachments_tool._list()
+        assert "F1 dup.txt" in listing and "F2 dup.txt" in listing
