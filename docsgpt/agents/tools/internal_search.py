@@ -249,7 +249,15 @@ class InternalSearchTool(Tool):
             link = f", url: {doc['url']}" if doc.get("url") else ""
             knowledge = quote_source_name(doc.get("source_name"))
             knowledge = f"knowledge: {knowledge}, " if knowledge else ""
-            formatted.append(f"[{number}] {header} ({knowledge}source: {source}{link})\n{text}")
+            # The location lets the model tell two same-text chunks on
+            # different pages apart and cite the registry number that matches.
+            location_bits = []
+            if doc.get("page") is not None and str(doc.get("page")).strip():
+                location_bits.append(f"page {doc['page']}")
+            if isinstance(doc.get("section"), str) and doc["section"].strip():
+                location_bits.append(doc["section"].strip())
+            location = f", {', '.join(location_bits)}" if location_bits else ""
+            formatted.append(f"[{number}] {header} ({knowledge}source: {source}{link}{location})\n{text}")
 
         result = "\n\n---\n\n".join(formatted)
         if failed:

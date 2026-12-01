@@ -30,6 +30,34 @@ _POOLS = pgconn._POOLS
 _pool_for = pgconn.pool_for
 
 
+def _pick_chunk_row(rows: List[tuple], *, page: Any = None) -> Optional[tuple]:
+    """Choose among content-key/excerpt matches the row at the cited page.
+
+    Rows come back id-ordered. Without a page locator, or when no duplicate's
+    metadata names that page, the lowest-id row wins -- the historical
+    "first copy" behaviour. A page match selects the exact duplicate so a
+    citation for the later page opens that page's chunk.
+
+    Args:
+        rows: ``(id, text, metadata)`` rows matching the content key/excerpt.
+        page: The citation's normalised page number, if any.
+
+    Returns:
+        The chosen row, or ``None`` when there are no rows.
+    """
+    if not rows:
+        return None
+    if page is None:
+        return rows[0]
+    from docsgpt.retriever.labels import location_matches
+
+    for row in rows:
+        metadata = row[2] if len(row) > 2 else {}
+        if location_matches(metadata or {}, page=page):
+            return row
+    return rows[0]
+
+
 class PGVectorStore(BaseVectorStore):
     def __init__(
         self,
@@ -375,10 +403,13 @@ class PGVectorStore(BaseVectorStore):
 
         Identifiers (table/column names) come from this instance's
         construction, never from a request, so they cannot be interpolated by a
-        caller; the query *values* are always bound parameters.
+        caller; the query *values* are always bound parameters. The row ``id``
+        is selected first so a hit carries its stable chunk identity: two
+        chunks can share text (the same paragraph on two PDF pages) and the
+        content key alone cannot tell their citations or reader links apart.
         """
         return (
-            f"SELECT {self._text_column}, {self._metadata_column}, "
+            f"SELECT id, {self._text_column}, {self._metadata_column}, "
             f"({self._vector_column} <=> %s::vector) AS distance "
             f"FROM {self._table_name} "
             "WHERE source_id = %s "
@@ -489,10 +520,24 @@ class PGVectorStore(BaseVectorStore):
                 max_distance = 1.0 - float(score_threshold)
 
             documents = []
-            for text, metadata, distance in results:
+            for row in results:
+                # The current SQL selects ``id`` first (4 columns); older
+                # mocked/result shapes in tests and any external caller may
+                # still hand back the 3-column (text, metadata, distance) row.
+                if len(row) == 4:
+                    row_id, text, metadata, distance = row
+                else:
+                    text, metadata, distance = row
+                    row_id = None
                 if max_distance is not None and distance is not None and distance > max_distance:
                     continue
-                metadata = metadata or {}
+                metadata = dict(metadata or {})
+                if row_id is not None:
+                    # The SERIAL row id is the chunk's stable identity within
+                    # this index generation; labels_from_metadata hands it to
+                    # citation numbering and the chunk lookup disambiguates
+                    # duplicate texts with it.
+                    metadata["chunk_id"] = str(row_id)
                 score = None if distance is None else 1.0 - float(distance)
                 documents.append(
                     (Document(page_content=text, metadata=metadata), score)
@@ -527,7 +572,7 @@ class PGVectorStore(BaseVectorStore):
 
         try:
             keyword_query = f"""
-            SELECT {self._text_column}, {self._metadata_column},
+            SELECT id, {self._text_column}, {self._metadata_column},
                    ts_rank(
                        to_tsvector('english', {self._text_column}),
                        websearch_to_tsquery('english', %s)
@@ -546,8 +591,16 @@ class PGVectorStore(BaseVectorStore):
             results = cursor.fetchall()
 
             documents = []
-            for text, metadata, _rank in results:
-                metadata = metadata or {}
+            for row in results:
+                # Tolerate the legacy 3-tuple mock shape (text, metadata, rank).
+                if len(row) == 4:
+                    row_id, text, metadata, _rank = row
+                else:
+                    text, metadata, _rank = row
+                    row_id = None
+                metadata = dict(metadata or {})
+                if row_id is not None:
+                    metadata["chunk_id"] = str(row_id)
                 documents.append(Document(page_content=text, metadata=metadata))
 
             conn.commit()
@@ -740,7 +793,13 @@ class PGVectorStore(BaseVectorStore):
             for doc_id, text, metadata in rows
         ]
 
-    def get_chunk_by_key(self, key: str, excerpt: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    def get_chunk_by_key(
+        self,
+        key: str,
+        excerpt: Optional[str] = None,
+        chunk_id: Optional[str] = None,
+        page: Any = None,
+    ) -> Optional[Dict[str, Any]]:
         """Find this source's chunk by its text's MD5 in one query.
 
         The source_id index narrows the scan to one source and Postgres's own
@@ -750,24 +809,111 @@ class PGVectorStore(BaseVectorStore):
         citation that is merely unreachable must not tell the reader the
         passage is gone.
 
+        Duplicate texts share a key (the same paragraph on two PDF pages).
+        When the citation carries the chunk's stable row ``chunk_id`` that row
+        is fetched directly; when it carries a ``page`` the duplicate whose
+        metadata names that page is chosen; with neither, the lowest id wins
+        as before.
+
         Args:
             key: The chunk key, 32 lowercase hex characters.
             excerpt: Text to fall back on, matched case-insensitively.
+            chunk_id: The citation's stable pgvector row id, if labelled.
+            page: The citation's page number, if labelled.
 
         Returns:
-            dict | None: ``{"doc_id", "text", "metadata"}``; the lowest id wins
-            for duplicate texts.
+            dict | None: ``{"doc_id", "text", "metadata"}``.
         """
+        if chunk_id is not None and str(chunk_id).strip().isdigit():
+            row = self._first_chunk_where("id = %s", int(str(chunk_id).strip()))
+            if row is not None:
+                return self._chunk_row_dict(row)
+            # The row id went stale (source rebuilt): fall through to the
+            # content-key lookup rather than telling the reader the chunk is gone.
+
+        if page is not None:
+            return self._get_duplicate_by_page(key, excerpt, page)
+
         row = self._first_chunk_where(f"md5({self._text_column}) = %s", key)
         needle = (excerpt or "").strip().lower()
         if row is None and needle:
-            row = self._first_chunk_where(f"strpos(lower({self._text_column}), %s) > 0", needle)
+            row = self._first_chunk_where(
+                f"strpos(lower({self._text_column}), %s) > 0", needle
+            )
         if not row:
             return None
+        return self._chunk_row_dict(row)
+
+    def _get_duplicate_by_page(
+        self, key: str, excerpt: Optional[str], page: Any
+    ) -> Optional[Dict[str, Any]]:
+        """Resolve a content key to the duplicate chunk on the cited page.
+
+        Fetches every key-matching row (duplicate texts are rare and few) and
+        picks the one whose metadata names ``page``; when none matches, the
+        lowest-id row is used so a page label the stored metadata lacks never
+        turns a resolvable citation into a missing chunk. The excerpt fallback
+        is page-filtered the same way.
+
+        Args:
+            key: The chunk key, 32 lowercase hex characters.
+            excerpt: Optional passage start for a re-chunked source.
+            page: The citation's page number.
+
+        Returns:
+            dict | None: The chosen chunk, or ``None`` when nothing matches.
+        """
+        rows = self._chunk_rows_where(f"md5({self._text_column}) = %s", (key,))
+        row = _pick_chunk_row(rows, page=page)
+        needle = (excerpt or "").strip().lower()
+        if row is None and needle:
+            excerpt_rows = self._chunk_rows_where(
+                f"strpos(lower({self._text_column}), %s) > 0", (needle,)
+            )
+            row = _pick_chunk_row(excerpt_rows, page=page)
+        if not row:
+            return None
+        return self._chunk_row_dict(row)
+
+    @staticmethod
+    def _chunk_row_dict(row: tuple) -> Dict[str, Any]:
+        """Convert a ``(id, text, metadata)`` query row to the chunk shape."""
         doc_id, text, metadata = row
         return {"doc_id": str(doc_id), "text": text, "metadata": metadata or {}}
 
-    def _first_chunk_where(self, condition: str, value: str) -> Optional[tuple]:
+    def _chunk_rows_where(self, condition: str, values: tuple) -> List[tuple]:
+        """All id-ordered ``(id, text, metadata)`` rows of this source matching ``condition``.
+
+        Args:
+            condition: A SQL predicate with ``%s`` placeholders.
+            values: The placeholder values in order.
+
+        Returns:
+            list[tuple]: The matching rows, ordered by ascending id.
+        """
+        conn = self._get_connection()
+        cursor = conn.cursor()
+        try:
+            cursor.execute(
+                f"SELECT id, {self._text_column}, {self._metadata_column} "
+                f"FROM {self._table_name} "
+                f"WHERE source_id = %s AND {condition} ORDER BY id;",
+                (self._source_id, *values),
+            )
+            rows = cursor.fetchall()
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                # Connection already gone; nothing left to roll back.
+                pass
+            raise
+        finally:
+            cursor.close()
+        return list(rows or [])
+
+    def _first_chunk_where(self, condition: str, value: Any) -> Optional[tuple]:
         """The lowest-id ``(id, text, metadata)`` row of this source matching ``condition``.
 
         Args:

@@ -265,3 +265,70 @@ class TestParentTextReachesPrompt:
         )
         # The child is within the parent, but must not be added as a second passage.
         assert full_prompt.count(self.CHILD) == 1
+
+
+@pytest.mark.unit
+class TestSameTextTwoPagesInPrompt:
+    """Identical paragraphs on two PDF pages stay two numbered documents.
+
+    The citation identity keeps them apart via ``page``; the prompt block must
+    show each index with its page so the model cites the right positional
+    number and the client's source list lines up with the answer.
+    """
+
+    SAME = "The warranty clause is identical on page two and page five."
+
+    def _agent(self, docs):
+        with patch("docsgpt.llm.llm_creator.LLMCreator.create_llm"), patch(
+            "docsgpt.llm.handlers.handler_creator.LLMHandlerCreator.create_handler"
+        ):
+            return ClassicAgent(
+                endpoint="stream",
+                llm_name="openai",
+                model_id="gpt-4o",
+                api_key="k",
+                prompt="SYSTEM",
+                decoded_token={"sub": "u"},
+                tool_executor=MagicMock(),
+                retrieved_docs=docs,
+            )
+
+    def test_two_page_copies_render_as_two_indexed_documents_with_pages(self):
+        from docsgpt.retriever.labels import chunk_key
+
+        key = chunk_key(self.SAME)
+        docs = [
+            {"text": self.SAME, "filename": "manual.pdf", "title": "manual.pdf",
+             "source": "manual.pdf", "chunk_key": key, "page": 2, "chunk_id": "11"},
+            {"text": self.SAME, "filename": "manual.pdf", "title": "manual.pdf",
+             "source": "manual.pdf", "chunk_key": key, "page": 5, "chunk_id": "27"},
+        ]
+        agent = self._agent(docs)
+        user_turn = agent._build_messages("SYSTEM", "What does the warranty say?")[-1]["content"]
+
+        assert '<document index="1">' in user_turn
+        assert '<document index="2">' in user_turn
+        assert "<page>2</page>" in user_turn
+        assert "<page>5</page>" in user_turn
+        # Both passages are present (not deduped away in the prompt block).
+        assert user_turn.count(self.SAME) == 2
+        # The registry seeded from the same list numbers the pages separately.
+        agent._attach_citation_registry()
+        from docsgpt.agents.citations import register_citation
+
+        registry = agent.tool_executor.citation_registry
+        assert register_citation(registry, docs[1]) == 2
+        assert len(registry) == 2
+
+    def test_unlocated_legacy_duplicates_still_render_both_positions(self):
+        # Old records carry no page/chunk id: the positional indices remain
+        # the source of truth even though the content identity collides.
+        docs = [
+            {"text": self.SAME, "filename": "old.pdf", "title": "old.pdf", "source": "old.pdf"},
+            {"text": self.SAME, "filename": "old.pdf", "title": "old.pdf", "source": "old.pdf"},
+        ]
+        agent = self._agent(docs)
+        user_turn = agent._build_messages("SYSTEM", "Summarize")[-1]["content"]
+        assert '<document index="1">' in user_turn
+        assert '<document index="2">' in user_turn
+        assert "<page>" not in user_turn

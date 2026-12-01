@@ -341,6 +341,8 @@ class ChunkByKey(Resource):
         params={
             "chunk_key": "The citation's ``chunk_key``: the MD5 of the chunk text",
             "excerpt": "Optional: the start of the cited passage, searched when the key misses",
+            "chunk_id": "Optional: the citation's stable chunk row id, used to pick the exact row when duplicate texts share a key",
+            "page": "Optional: the citation's page number, used to disambiguate same-text chunks on different pages",
         },
     )
     def get(self, source_id: str):
@@ -364,6 +366,12 @@ class ChunkByKey(Resource):
                 jsonify({"success": False, "message": "chunk_key must be 32 hex characters"}), 400
             )
         excerpt = (request.args.get("excerpt") or "").strip()[:_EXCERPT_MAX] or None
+        # Location disambiguation for duplicate-text chunks (the same paragraph
+        # on two PDF pages). Forwarded only when supplied, so older callers
+        # keep the historical first-copy lookup.
+        chunk_id = (request.args.get("chunk_id") or "").strip() or None
+        page_raw = (request.args.get("page") or "").strip()
+        page = int(page_raw) if page_raw.isdigit() else None
         try:
             with db_readonly() as conn:
                 doc, ra = load_source(conn, source_id, user, "use")
@@ -373,7 +381,12 @@ class ChunkByKey(Resource):
             current_app.logger.error(f"Error resolving source: {e}", exc_info=True)
             return make_response(jsonify({"success": False}), 400)
         try:
-            chunk = get_vector_store(str(doc["id"])).get_chunk_by_key(key, excerpt=excerpt)
+            lookup_kwargs: Dict[str, Any] = {"excerpt": excerpt}
+            if chunk_id is not None:
+                lookup_kwargs["chunk_id"] = chunk_id
+            if page is not None:
+                lookup_kwargs["page"] = page
+            chunk = get_vector_store(str(doc["id"])).get_chunk_by_key(key, **lookup_kwargs)
         except NotImplementedError:
             return make_response(
                 jsonify({"success": False, "message": "Chunk lookup not supported", "reason": "unsupported"}),

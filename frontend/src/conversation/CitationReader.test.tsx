@@ -292,6 +292,43 @@ describe('CitationReader', () => {
     expect(note.className).toContain('text-warning');
     expect(header().textContent).toContain('conversation.sources.withheld');
   });
+
+  it('forwards the cited page and chunk row id so a duplicate-text page opens exactly', async () => {
+    service.getSourceChunk.mockReturnValue(json(200, CHUNK));
+    await render({ ...FILE, page: 5, chunk_id: '27' });
+
+    expect(service.getSourceChunk).toHaveBeenCalledWith(
+      'src-1',
+      'a'.repeat(32),
+      'tok',
+      'Staff accrue 25 days',
+      { chunkId: '27', page: 5 },
+    );
+    const labels = [...body().querySelectorAll('dt')].map(
+      (dt) => dt.textContent,
+    );
+    expect(labels).toContain('conversation.sources.reader.page');
+    const pageValue = [...body().querySelectorAll('dd')].find(
+      (dd) => dd.textContent?.trim() === '5',
+    );
+    expect(pageValue).toBeTruthy();
+  });
+
+  it('shows no page row for an old source that carries no location', async () => {
+    service.getSourceChunk.mockReturnValue(json(200, CHUNK));
+    await render(FILE);
+    const labels = [...body().querySelectorAll('dt')].map(
+      (dt) => dt.textContent,
+    );
+    expect(labels).not.toContain('conversation.sources.reader.page');
+    // The lookup keeps the legacy four-argument call shape.
+    expect(service.getSourceChunk).toHaveBeenCalledWith(
+      'src-1',
+      'a'.repeat(32),
+      'tok',
+      'Staff accrue 25 days',
+    );
+  });
 });
 
 describe('CitationReader › Open in Knowledge', () => {

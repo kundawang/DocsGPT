@@ -2220,7 +2220,7 @@ class BaseAgent(ABC):
         tools numbered them, so the n-th source is the one the model cited as
         ``[n]`` even when the graph tool ran before internal search.
         """
-        from docsgpt.agents.citations import citation_key
+        from docsgpt.agents.citations import same_citation
 
         executor = getattr(self, "tool_executor", None)
         registry = getattr(executor, "citation_registry", None)
@@ -2231,11 +2231,11 @@ class BaseAgent(ABC):
             return
 
         merged = list(self.retrieved_docs or [])
-        seen = {citation_key(d) for d in merged}
         for doc in tool_docs:
-            k = citation_key(doc)
-            if k not in seen:
-                seen.add(k)
+            # Predicate matching (not a flat key set): identical text on two
+            # pages carries different locations and stays two sources, while
+            # the same chunk from another path reuses the merged entry.
+            if not any(same_citation(existing, doc) for existing in merged):
                 merged.append(doc)
         self.retrieved_docs = merged
 

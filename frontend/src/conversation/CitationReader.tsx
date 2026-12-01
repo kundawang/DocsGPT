@@ -89,6 +89,16 @@ export default function CitationReader({
 
   const sourceId = source.source_id;
   const chunkKey = source.chunk_key;
+  // Location disambiguation for duplicate texts (the same paragraph on two
+  // pages): the labelled row id/page makes the chunk endpoint return the exact
+  // chunk this number cites instead of the lowest-id content-key match. The
+  // argument is omitted entirely for old sources without location metadata,
+  // keeping the historical four-argument lookup.
+  const chunkLocator: { chunkId?: string; page?: number | string | null } = {};
+  if (source.chunk_id) chunkLocator.chunkId = String(source.chunk_id);
+  if (source.page !== undefined && source.page !== null && source.page !== '')
+    chunkLocator.page = source.page;
+  const hasChunkLocator = Boolean(chunkLocator.chunkId || chunkLocator.page);
   // A withheld source's text is a placeholder: nothing to search or show.
   const withheld = Boolean(source.withheld);
   const excerpt = withheld ? '' : sourceExcerpt(source);
@@ -104,13 +114,17 @@ export default function CitationReader({
     };
 
     setState({ status: 'loading' });
-    userService
-      .getSourceChunk(
-        sourceId,
-        chunkKey,
-        token,
-        excerpt.slice(0, SEARCH_LENGTH).trim() || undefined,
-      )
+    const excerptArg = excerpt.slice(0, SEARCH_LENGTH).trim() || undefined;
+    const chunkRequest = hasChunkLocator
+      ? userService.getSourceChunk(
+          sourceId,
+          chunkKey,
+          token,
+          excerptArg,
+          chunkLocator,
+        )
+      : userService.getSourceChunk(sourceId, chunkKey, token, excerptArg);
+    chunkRequest
       .then(async (response) => {
         if (response.ok) {
           const body = await response.json();
@@ -142,7 +156,15 @@ export default function CitationReader({
     return () => {
       cancelled = true;
     };
-  }, [sourceId, chunkKey, excerpt, token, attempt]);
+  }, [
+    sourceId,
+    chunkKey,
+    excerpt,
+    token,
+    attempt,
+    source.chunk_id,
+    source.page,
+  ]);
 
   const href = sourceHref(source);
   const ready = state.status === 'ready' ? state : null;
@@ -152,6 +174,7 @@ export default function CitationReader({
     ready?.source?.kind ??
     (listed?.type === 'wiki' ? 'wiki' : listed?.config?.kind);
   const metadata = ready?.chunk.metadata ?? {};
+  const citedPage = source.page ?? metadata.page;
   const path =
     typeof metadata.source === 'string' ? metadata.source : source.source;
   const tokens = formatChunkTokens(
@@ -262,6 +285,14 @@ export default function CitationReader({
               )}
             >
               <span className="wrap-anywhere">{path}</span>
+            </DescriptionItem>
+          ) : null}
+          {kind !== 'wiki' &&
+          citedPage !== undefined &&
+          citedPage !== null &&
+          citedPage !== '' ? (
+            <DescriptionItem label={t('conversation.sources.reader.page')}>
+              <span className="tabular-nums">{String(citedPage)}</span>
             </DescriptionItem>
           ) : null}
           {ready?.source?.date ? (

@@ -178,6 +178,13 @@ class GraphSearchTool(Tool):
             if doc not in self.retrieved_docs:
                 self.retrieved_docs.append(doc)
             header = doc["filename"] or doc["title"]
+            location_bits = []
+            if doc.get("page") is not None and str(doc.get("page")).strip():
+                location_bits.append(f"page {doc['page']}")
+            if isinstance(doc.get("section"), str) and doc["section"].strip():
+                location_bits.append(doc["section"].strip())
+            if location_bits:
+                header = f"{header} ({', '.join(location_bits)})"
             # Numbered from the answer's registry so a ``[n]`` the model
             # writes for this page opens it.
             number = register_citation(self.config.get("citation_registry"), doc)

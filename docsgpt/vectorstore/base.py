@@ -849,20 +849,31 @@ class BaseVectorStore(ABC):
             raise NotImplementedError(f"{type(self).__name__} cannot list its chunks")
         return chunks
 
-    def get_chunk_by_key(self, key: str, excerpt: Optional[str] = None) -> Optional[dict]:
+    def get_chunk_by_key(
+        self,
+        key: str,
+        excerpt: Optional[str] = None,
+        chunk_id: Optional[str] = None,
+        page: Optional[int] = None,
+    ) -> Optional[dict]:
         """Return the chunk whose text hashes to ``key``, or ``None``.
 
         ``key`` is a citation's ``chunk_key`` (the MD5 of the chunk text, see
         ``docsgpt.retriever.labels.chunk_key``). Default implementation hashes
         every chunk in one pass of :meth:`_scan_chunks`; override with a query
         where the store can hash server-side. Duplicate texts share a key, and
-        the first copy wins. A re-chunked source no longer has the key, so the
-        same pass also notes the first chunk containing ``excerpt``, the start
-        of the passage the answer saved.
+        the first copy wins unless the citation carries a ``chunk_id`` (exact
+        row) or ``page`` (the duplicate whose metadata names that page); the
+        locator keeps a same-text-different-page citation from opening the
+        wrong copy. A re-chunked source no longer has the key, so the same pass
+        also notes the first chunk containing ``excerpt``, the start of the
+        passage the answer saved.
 
         Args:
             key: The chunk key, 32 lowercase hex characters.
             excerpt: Text to fall back on, matched case-insensitively.
+            chunk_id: The citation's stable chunk row id, if labelled.
+            page: The citation's page number, if labelled.
 
         Returns:
             dict | None: ``{"doc_id", "text", "metadata"}`` for the chunk.
@@ -873,14 +884,21 @@ class BaseVectorStore(ABC):
         from docsgpt.retriever.labels import chunk_key
 
         needle = (excerpt or "").strip().lower()
+        key_matches: List[dict] = []
         by_excerpt = None
         for chunk in self._scan_chunks():
             text = chunk.get("text") or ""
             if chunk_key(text) == key:
-                return _chunk_row(chunk)
+                key_matches.append(chunk)
             if needle and by_excerpt is None and needle in text.lower():
                 by_excerpt = chunk
-        return _chunk_row(by_excerpt) if by_excerpt else None
+
+        chosen = _select_duplicate(key_matches, chunk_id=chunk_id, page=page)
+        if chosen is not None:
+            return _chunk_row(chosen)
+        if by_excerpt is not None:
+            return _chunk_row(by_excerpt)
+        return None
 
     def is_azure_configured(self):
         """Kept for compatibility; delegates to the module-level check."""
@@ -889,6 +907,42 @@ class BaseVectorStore(ABC):
     def _get_embeddings(self, embeddings_name, embeddings_key=None):
         """Resolve embeddings for this store; see :func:`get_embeddings`."""
         return get_embeddings(embeddings_name, embeddings_key)
+
+
+def _select_duplicate(
+    matches: List[dict],
+    *,
+    chunk_id: Optional[str] = None,
+    page: Optional[int] = None,
+) -> Optional[dict]:
+    """Pick the cited row among chunks sharing a content key.
+
+    An explicit ``chunk_id`` matches the row's ``doc_id`` exactly; otherwise a
+    ``page`` is matched against the chunk metadata. With no usable locator, or
+    when no row matches, the first match wins (the historical behaviour).
+
+    Args:
+        matches: Key-matching chunks in store order.
+        chunk_id: The citation's stable chunk id.
+        page: The citation's page number.
+
+    Returns:
+        The chosen chunk dict, or ``None`` for an empty list.
+    """
+    from docsgpt.retriever.labels import location_matches
+
+    if not matches:
+        return None
+    if chunk_id is not None and str(chunk_id).strip():
+        wanted = str(chunk_id).strip()
+        for chunk in matches:
+            if str(chunk.get("doc_id") or chunk.get("id") or "") == wanted:
+                return chunk
+    if page is not None:
+        for chunk in matches:
+            if location_matches(chunk.get("metadata") or {}, page=page):
+                return chunk
+    return matches[0]
 
 
 def _chunk_row(chunk: dict) -> dict:

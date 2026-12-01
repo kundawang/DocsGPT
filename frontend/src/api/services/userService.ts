@@ -392,9 +392,10 @@ const userService = {
     chunkKey: string,
     token: string | null,
     excerpt?: string,
+    locator?: { chunkId?: string; page?: number | string | null },
   ): Promise<Response> =>
     throttledApiClient.get(
-      endpoints.USER.SOURCE_CHUNK(sourceId, chunkKey, excerpt),
+      endpoints.USER.SOURCE_CHUNK(sourceId, chunkKey, excerpt, locator),
       token,
     ),
   addChunk: (data: any, token: string | null): Promise<any> =>

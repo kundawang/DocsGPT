@@ -22,6 +22,14 @@ export type AnswerSource = {
   filename?: string;
   source_id?: string;
   chunk_key?: string;
+  // The chunk's position inside its source, when retrieval could label it.
+  // Two chunks with identical text on different pages carry different
+  // ``page``/``chunk_id``; the citation numbering keeps them apart and the
+  // chunk reader uses these to resolve the exact duplicate. Absent on
+  // sessions saved before location metadata existed.
+  page?: number | string | null;
+  section?: string | null;
+  chunk_id?: string | null;
   // A chunk synced from a connection names the service, never the account.
   connector_key?: string | null;
   connector_name?: string | null;

@@ -70,8 +70,10 @@ def format_docs_for_prompt(docs: Optional[list]) -> Optional[str]:
     that names a source can be matched to its chunks; the name is any
     owner's text, so it is quoted and cannot close a tag), a ``<source>`` subtag
     (when a filename/title is known) so the model can tell chunks apart and
-    cite them by name, and a ``<url>`` subtag when the chunk's file has a
-    link in the service it was synced from.
+    cite them by name, a ``<page>``/``<section>`` subtag when the chunk's
+    location is known (two chunks can carry identical text on different pages),
+    and a ``<url>`` subtag when the chunk's file has a link in the service it
+    was synced from.
     """
     if not docs:
         return None
@@ -84,6 +86,14 @@ def format_docs_for_prompt(docs: Optional[list]) -> Optional[str]:
             lines.append(f"<knowledge>{knowledge}</knowledge>")
         if source:
             lines.append(f"<source>{source}</source>")
+        # Location after the source tag so prompts/tests matching the opening
+        # ``<document index="n">\n<source>...`` stay intact for unlocated docs.
+        page = doc.get("page")
+        if page is not None and str(page).strip():
+            lines.append(f"<page>{page}</page>")
+        section = doc.get("section")
+        if isinstance(section, str) and section.strip():
+            lines.append(f"<section>{quote_source_name(section)}</section>")
         if doc.get("url"):
             lines.append(f"<url>{doc['url']}</url>")
         lines.append(f"<content>\n{doc.get('text', '')}\n</content>")

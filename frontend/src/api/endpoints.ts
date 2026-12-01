@@ -119,9 +119,23 @@ const endpoints = {
     SOURCE_DEFAULTS: '/api/sources/defaults',
     SOURCE_WORKSPACE: (id: string) =>
       `/api/sources/${encodeURIComponent(id)}/workspace`,
-    SOURCE_CHUNK: (id: string, chunkKey: string, excerpt?: string) => {
+    SOURCE_CHUNK: (
+      id: string,
+      chunkKey: string,
+      excerpt?: string,
+      locator?: { chunkId?: string; page?: number | string | null },
+    ) => {
       const params = new URLSearchParams({ chunk_key: chunkKey });
       if (excerpt) params.set('excerpt', excerpt);
+      // Disambiguate duplicate texts (the same paragraph on two PDF pages):
+      // the citation's stable row id or page selects the exact stored chunk.
+      if (locator?.chunkId) params.set('chunk_id', locator.chunkId);
+      if (
+        locator?.page !== undefined &&
+        locator.page !== null &&
+        locator.page !== ''
+      )
+        params.set('page', String(locator.page));
       return `/api/sources/${id}/chunk?${params.toString()}`;
     },
     CREATE_WIKI: '/api/sources/wiki',

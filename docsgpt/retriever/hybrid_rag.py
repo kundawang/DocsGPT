@@ -16,13 +16,20 @@ RRF_K = 60
 
 
 def _doc_key(doc):
-    """Stable identity for a hit so the same chunk fuses across both lists."""
+    """Stable identity for a hit so the same chunk fuses across both lists.
+
+    The store row id is the strongest identity (two pages can share text);
+    fall back to source plus content for stores/paths that do not label an id.
+    """
     if hasattr(doc, "page_content") and hasattr(doc, "metadata"):
         content = doc.page_content
         metadata = doc.metadata or {}
     else:
         content = doc.get("text", doc.get("page_content", ""))
         metadata = doc.get("metadata") or {}
+    chunk_id = metadata.get("chunk_id")
+    if chunk_id:
+        return ("chunk", str(chunk_id))
     source = metadata.get("source", "")
     return (source, content)
 
